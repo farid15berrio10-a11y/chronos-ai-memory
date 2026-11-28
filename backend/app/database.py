@@ -4,13 +4,15 @@ import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
 import numpy as np
 
 from app.schemas import BaselineFactRecord, FactRecord, FactStatus, UserPublic
+
+DEFAULT_BASE_TIME = datetime(2026, 11, 27, 10, 0, 0, tzinfo=timezone.utc)
 
 
 def to_utc(dt: datetime) -> datetime:
@@ -112,8 +114,58 @@ class MemoryStore:
 
                 CREATE INDEX IF NOT EXISTS idx_baseline_user
                 ON baseline_facts(user_id);
+
+                CREATE TABLE IF NOT EXISTS user_clocks (
+                    user_id TEXT PRIMARY KEY,
+                    base_time TEXT NOT NULL,
+                    simulated_now TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
                 """
             )
+
+    # ---------- Per-User Simulated Clock ----------
+
+    def get_user_clock(self, user_id: str) -> tuple[datetime, datetime, int]:
+        """Return (base_time, simulated_now, days_elapsed) isolated by user_id."""
+        default_iso = DEFAULT_BASE_TIME.isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO user_clocks (user_id, base_time, simulated_now) VALUES (?, ?, ?)",
+                (user_id, default_iso, default_iso),
+            )
+            row = conn.execute(
+                "SELECT base_time, simulated_now FROM user_clocks WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        base_time = to_utc(datetime.fromisoformat(row["base_time"]))
+        simulated_now = to_utc(datetime.fromisoformat(row["simulated_now"]))
+        days_elapsed = max(0, int((simulated_now - base_time).total_seconds() // 86400))
+        return base_time, simulated_now, days_elapsed
+
+    def advance_user_clock(self, user_id: str, days: int) -> tuple[datetime, datetime, int]:
+        """Advance the user's simulated clock forward by `days`."""
+        base_time, simulated_now, _ = self.get_user_clock(user_id)
+        new_now = simulated_now + timedelta(days=days)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE user_clocks SET simulated_now = ? WHERE user_id = ?",
+                (new_now.isoformat(), user_id),
+            )
+        days_elapsed = max(0, int((new_now - base_time).total_seconds() // 86400))
+        return base_time, new_now, days_elapsed
+
+    def reset_user_clock_and_memory(self, user_id: str) -> tuple[datetime, datetime, int]:
+        """Clear user's facts and reset user's simulated clock back to Day 0."""
+        default_iso = DEFAULT_BASE_TIME.isoformat()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM facts WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM baseline_facts WHERE user_id = ?", (user_id,))
+            conn.execute(
+                "INSERT OR REPLACE INTO user_clocks (user_id, base_time, simulated_now) VALUES (?, ?, ?)",
+                (user_id, default_iso, default_iso),
+            )
+        return DEFAULT_BASE_TIME, DEFAULT_BASE_TIME, 0
 
     # ---------- Users ----------
 

@@ -212,6 +212,79 @@ class ResetResponse(BaseModel):
     deleted_facts: int
 
 
+class TemporalClassification(BaseModel):
+    """Temporal classification summary returned to Lovable /query UI."""
+
+    intent: TemporalIntentType
+    reason: str
+
+
+class IngestRequest(BaseModel):
+    """Payload to ingest a user message into both memory engines."""
+
+    message: str = Field(..., min_length=1, max_length=2000)
+
+
+class IngestResponse(BaseModel):
+    """Comparison output after ingesting into Baseline and Bi-temporal engines."""
+
+    simulated_now: datetime
+    days_elapsed: int
+    extracted_facts: list[ExtractedFact]
+    baseline_added: list[BaselineFactRecord]
+    bitemporal_actions: list[ReconcileEvent]
+
+
+class QueryRequest(BaseModel):
+    """Payload to query both engines simultaneously."""
+
+    question: str = Field(..., min_length=1, max_length=2000)
+
+
+class QueryResponse(BaseModel):
+    """Side-by-side comparison response for the Lovable split-screen UI."""
+
+    simulated_now: datetime
+    days_elapsed: int
+    temporal_classification: TemporalClassification
+    baseline: BaselineCompareResult
+    bitemporal: BitemporalCompareResult
+
+
+class TimeAdvanceRequest(BaseModel):
+    """Advance the user's simulated clock forward in days."""
+
+    days: int = Field(default=45, ge=1, le=3650)
+
+
+class TimeStateResponse(BaseModel):
+    """Current simulated clock state."""
+
+    base_time: datetime
+    simulated_now: datetime
+    days_elapsed: int
+
+
+class FactsResponse(BaseModel):
+    """User-scoped facts snapshot with simulated clock for Lovable inspector."""
+
+    simulated_now: datetime
+    days_elapsed: int
+    active_count: int
+    superseded_count: int
+    facts: list[FactRecord]
+    baseline_facts: list[BaselineFactRecord]
+
+
+class SeedResponse(BaseModel):
+    """Response after loading the pre-built judge demo scenario."""
+
+    simulated_now: datetime
+    days_elapsed: int
+    seeded_messages: list[str]
+    facts_count: int
+
+
 class HealthResponse(BaseModel):
     """Health check response."""
 

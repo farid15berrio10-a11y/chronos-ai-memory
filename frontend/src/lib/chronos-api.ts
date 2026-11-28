@@ -27,10 +27,16 @@ export interface AuthResponse {
   user: UserPublic;
 }
 
-export interface HealthResponse {
+export interface ClockState {
+  base_time?: string;
+  simulated_now: string;
+  days_elapsed: number;
+}
+
+export interface Health {
   status: string;
   mock_mode: boolean;
-  provider: string;
+  provider?: string;
 }
 
 export interface ReconciliationAction {
@@ -42,7 +48,7 @@ export interface ReconciliationAction {
   reason: string;
 }
 
-export interface TemporalFactScore {
+export interface TemporalFact {
   id: string;
   fact_text: string;
   status: 'ACTIVE' | 'SUPERSEDED';
@@ -61,27 +67,8 @@ export interface BaselineRetrievedFact {
   created_at: string;
 }
 
-export interface CompareResponse {
-  simulated_date: string;
-  has_facts: boolean;
-  is_question: boolean;
-  baseline: {
-    answer: string;
-    added_count: number;
-    retrieved: BaselineRetrievedFact[];
-  };
-  bitemporal: {
-    answer: string;
-    temporal_intent: 'PRESENT' | 'PAST';
-    temporal_reason: string;
-    actions: ReconciliationAction[];
-    retrieved: TemporalFactScore[];
-  };
-}
-
 export interface FactRecord {
   id: string;
-  user_id: string;
   fact_text: string;
   status: 'ACTIVE' | 'SUPERSEDED';
   valid_from: string;
@@ -90,11 +77,29 @@ export interface FactRecord {
   created_at: string;
 }
 
-export interface MemoryFactsResponse {
+export interface FactsResponse extends ClockState {
   active_count: number;
   superseded_count: number;
   facts: FactRecord[];
-  baseline_count: number;
+}
+
+export interface IngestResponse extends ClockState {
+  bitemporal_actions: ReconciliationAction[];
+}
+
+export interface QueryResponse extends ClockState {
+  temporal_classification: {
+    intent: 'PRESENT' | 'PAST';
+    reason: string;
+  };
+  baseline: {
+    answer: string;
+    retrieved: BaselineRetrievedFact[];
+  };
+  bitemporal: {
+    answer: string;
+    retrieved: TemporalFact[];
+  };
 }
 
 export class UnauthorizedError extends Error {
@@ -172,38 +177,53 @@ export function fetchMe(): Promise<UserPublic> {
   return apiRequest<UserPublic>('/auth/me');
 }
 
-export function compareChat(
-  message: string,
-  simulatedDateIso: string,
-): Promise<CompareResponse> {
-  return apiRequest<CompareResponse>('/chat/compare', {
+export function ingestMemory(message: string): Promise<IngestResponse> {
+  return apiRequest<IngestResponse>('/ingest', {
     method: 'POST',
-    body: JSON.stringify({ message, simulated_date: simulatedDateIso }),
+    body: JSON.stringify({ message }),
   });
 }
 
-export function fetchMemoryFacts(): Promise<MemoryFactsResponse> {
-  return apiRequest<MemoryFactsResponse>('/memory/facts');
+export function queryMemory(question: string): Promise<QueryResponse> {
+  return apiRequest<QueryResponse>('/query', {
+    method: 'POST',
+    body: JSON.stringify({ question }),
+  });
 }
 
-export function resetMemory(): Promise<{ status: string; deleted_facts: number }> {
-  return apiRequest<{ status: string; deleted_facts: number }>('/memory/reset', {
+export function advanceTime(days = 45): Promise<ClockState> {
+  return apiRequest<ClockState>('/time/advance', {
+    method: 'POST',
+    body: JSON.stringify({ days }),
+  });
+}
+
+export function seedDemo(): Promise<ClockState> {
+  return apiRequest<ClockState>('/demo/seed', {
     method: 'POST',
   });
 }
 
-export function formatShortDate(value?: string | null): string {
+export function resetDemo(): Promise<ClockState> {
+  return apiRequest<ClockState>('/demo/reset', {
+    method: 'POST',
+  });
+}
+
+export function formatDate(value?: string | null, withTime = false): string {
   if (!value) return '—';
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return value;
-  return parsed.toLocaleDateString('es-ES', {
+
+  return parsed.toLocaleString('es-ES', {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
+    ...(withTime ? { hour: '2-digit', minute: '2-digit' } : {}),
   });
 }
 
-export function formatScore(value?: number | null): string {
+export function score(value?: number | null): string {
   if (value === null || value === undefined || Number.isNaN(value)) return '—';
   return value.toFixed(2);
 }

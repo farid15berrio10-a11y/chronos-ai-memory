@@ -31,14 +31,36 @@ from app.schemas import (
     BitemporalCompareResult,
     CompareRequest,
     CompareResponse,
+    ExtractedFact,
+    FactsResponse,
     HealthResponse,
+    IngestRequest,
+    IngestResponse,
     LoginRequest,
     MemoryFactsResponse,
+    MessageAnalysis,
+    QueryRequest,
+    QueryResponse,
     ReconcileEvent,
     RegisterRequest,
     ResetResponse,
+    SeedResponse,
+    TemporalClassification,
+    TimeAdvanceRequest,
+    TimeStateResponse,
     UserPublic,
 )
+
+DEMO_SCENARIO_STEPS: list[tuple[int, str]] = [
+    (
+        0,
+        "Vivo en Madrid, trabajo como Backend Dev en Empresa A y mi proyecto prioritario es Alpha.",
+    ),
+    (
+        5,
+        "Me mudé a Barcelona y ahora trabajo como Tech Lead en Empresa B.",
+    ),
+]
 
 
 @dataclass
@@ -353,6 +375,169 @@ def create_app(
     ) -> ResetResponse:
         deleted = svc.store.reset_user_memory(user_id=current_user.id)
         return ResetResponse(status="reset", deleted_facts=deleted)
+
+    # ---------- Lovable UI Endpoints (User-Isolated + Per-User Clock) ----------
+
+    def _ingest_for_user(
+        svc: AppServices, user_id: str, message: str
+    ) -> IngestResponse:
+        llm, baseline, bitemporal = _require_llm(svc)
+        _, simulated_now, days_elapsed = svc.store.get_user_clock(user_id)
+        analysis = llm.analyze_message(message)
+        extracted = analysis.facts or [
+            ExtractedFact(fact_text=message.strip(), importance=0.75)
+        ]
+        extracted_with_embeddings = [
+            (fact, llm.embed(fact.fact_text)) for fact in extracted
+        ]
+        baseline_added = baseline.ingest_facts(
+            user_id=user_id,
+            fact_texts_with_embeddings=[
+                (fact.fact_text, emb) for fact, emb in extracted_with_embeddings
+            ],
+            simulated_date=simulated_now,
+        )
+        bitemporal_actions = bitemporal.write_facts(
+            user_id=user_id,
+            extracted_with_embeddings=extracted_with_embeddings,
+            simulated_date=simulated_now,
+        )
+        return IngestResponse(
+            simulated_now=simulated_now,
+            days_elapsed=days_elapsed,
+            extracted_facts=extracted,
+            baseline_added=baseline_added,
+            bitemporal_actions=bitemporal_actions,
+        )
+
+    @app.post("/ingest", response_model=IngestResponse)
+    def ingest(
+        payload: IngestRequest,
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> IngestResponse:
+        return _ingest_for_user(svc, current_user.id, payload.message)
+
+    @app.post("/query", response_model=QueryResponse)
+    def query(
+        payload: QueryRequest,
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> QueryResponse:
+        llm, baseline, bitemporal = _require_llm(svc)
+        _, simulated_now, days_elapsed = svc.store.get_user_clock(current_user.id)
+        analysis = llm.analyze_message(payload.question)
+        query_analysis = MessageAnalysis(
+            has_facts=False,
+            facts=[],
+            is_question=True,
+            temporal_intent=analysis.temporal_intent,
+            days_ago_start=analysis.days_ago_start,
+            days_ago_end=analysis.days_ago_end,
+            temporal_reason=analysis.temporal_reason,
+        )
+        q_emb = llm.embed(payload.question)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_base = pool.submit(
+                baseline.query,
+                current_user.id,
+                payload.question,
+                q_emb,
+                simulated_now,
+            )
+            f_bitemp = pool.submit(
+                bitemporal.query,
+                current_user.id,
+                query_analysis,
+                payload.question,
+                q_emb,
+                simulated_now,
+            )
+            baseline_res = f_base.result()
+            bitemporal_res = f_bitemp.result()
+
+        return QueryResponse(
+            simulated_now=simulated_now,
+            days_elapsed=days_elapsed,
+            temporal_classification=TemporalClassification(
+                intent=bitemporal_res.temporal_intent,
+                reason=bitemporal_res.temporal_reason,
+            ),
+            baseline=baseline_res,
+            bitemporal=bitemporal_res,
+        )
+
+    @app.post("/time/advance", response_model=TimeStateResponse)
+    def advance_time(
+        payload: TimeAdvanceRequest,
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> TimeStateResponse:
+        base_time, simulated_now, days_elapsed = svc.store.advance_user_clock(
+            current_user.id, payload.days
+        )
+        return TimeStateResponse(
+            base_time=base_time,
+            simulated_now=simulated_now,
+            days_elapsed=days_elapsed,
+        )
+
+    @app.get("/facts", response_model=FactsResponse)
+    def list_facts(
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> FactsResponse:
+        _, simulated_now, days_elapsed = svc.store.get_user_clock(current_user.id)
+        all_facts = svc.store.list_facts(user_id=current_user.id)
+        baseline_facts = svc.store.list_baseline_facts(user_id=current_user.id)
+        active_count = sum(1 for f in all_facts if f.status == "ACTIVE")
+        superseded_count = sum(1 for f in all_facts if f.status == "SUPERSEDED")
+        return FactsResponse(
+            simulated_now=simulated_now,
+            days_elapsed=days_elapsed,
+            active_count=active_count,
+            superseded_count=superseded_count,
+            facts=all_facts,
+            baseline_facts=baseline_facts,
+        )
+
+    @app.post("/demo/seed", response_model=SeedResponse)
+    def seed_demo(
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> SeedResponse:
+        _require_llm(svc)
+        svc.store.reset_user_clock_and_memory(current_user.id)
+        messages: list[str] = []
+        for advance_days, msg in DEMO_SCENARIO_STEPS:
+            if advance_days > 0:
+                svc.store.advance_user_clock(current_user.id, advance_days)
+            _ingest_for_user(svc, current_user.id, msg)
+            messages.append(msg)
+
+        _, simulated_now, days_elapsed = svc.store.get_user_clock(current_user.id)
+        facts_count = len(svc.store.list_facts(user_id=current_user.id))
+        return SeedResponse(
+            simulated_now=simulated_now,
+            days_elapsed=days_elapsed,
+            seeded_messages=messages,
+            facts_count=facts_count,
+        )
+
+    @app.post("/demo/reset", response_model=TimeStateResponse)
+    def reset_demo(
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> TimeStateResponse:
+        base_time, simulated_now, days_elapsed = svc.store.reset_user_clock_and_memory(
+            current_user.id
+        )
+        return TimeStateResponse(
+            base_time=base_time,
+            simulated_now=simulated_now,
+            days_elapsed=days_elapsed,
+        )
 
     return app
 

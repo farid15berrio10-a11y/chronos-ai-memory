@@ -390,10 +390,13 @@ class MockLLMProvider:
                 ),
             )
 
-        # Statement with facts
+        # Statement with facts (preserve numeric commas like $5,000)
         chunks = [
             part.strip()
-            for part in re.split(r"[.;\n]+|\s+y\s+(?=mi\s|recort|me\s)", trimmed)
+            for part in re.split(
+                r"[.;\n]+|,\s+(?=trabajo|vivo|me\s+mud|mi\s+)|\s+y\s+(?=mi\s|recort|me\s|ahora\s|trabajo\s)",
+                trimmed,
+            )
             if part.strip()
         ]
         if not chunks:

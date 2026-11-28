@@ -234,3 +234,39 @@ def test_zero_config_defaults_to_mock_provider_when_no_api_keys() -> None:
     assert health.status_code == 200
     assert health.json()["mock_mode"] is True
     assert health.json()["provider"] == "mock"
+
+
+def test_lovable_endpoints_are_user_isolated_with_per_user_clock() -> None:
+    client = _make_test_client()
+    assert client.get("/facts").status_code == 401
+    assert client.post("/demo/seed").status_code == 401
+
+    headers_a = _register_and_headers(client, "user_lovable_a", "a@lovable.dev")
+    headers_b = _register_and_headers(client, "user_lovable_b", "b@lovable.dev")
+
+    seed_a = client.post("/demo/seed", headers=headers_a)
+    assert seed_a.status_code == 200
+    assert seed_a.json()["days_elapsed"] == 5
+    assert seed_a.json()["facts_count"] >= 4
+
+    adv_a = client.post("/time/advance", headers=headers_a, json={"days": 45})
+    assert adv_a.status_code == 200
+    assert adv_a.json()["days_elapsed"] == 50
+
+    # User B remains untouched at Day 0 with 0 facts
+    facts_b = client.get("/facts", headers=headers_b).json()
+    assert facts_b["days_elapsed"] == 0
+    assert facts_b["active_count"] == 0
+
+    # User A queries present and past cleanly
+    q_present = client.post("/query", headers=headers_a, json={"question": "¿Dónde vivo ahora?"}).json()
+    assert q_present["temporal_classification"]["intent"] == "PRESENT"
+    assert any("Barcelona" in f["fact_text"] for f in q_present["bitemporal"]["retrieved"])
+
+    q_past = client.post("/query", headers=headers_a, json={"question": "¿Dónde vivía hace 48 días?"}).json()
+    assert q_past["temporal_classification"]["intent"] == "PAST"
+    assert any("Madrid" in f["fact_text"] for f in q_past["bitemporal"]["retrieved"])
+
+    reset_a = client.post("/demo/reset", headers=headers_a)
+    assert reset_a.status_code == 200
+    assert reset_a.json()["days_elapsed"] == 0
