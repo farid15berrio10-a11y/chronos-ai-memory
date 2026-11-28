@@ -1,8 +1,4 @@
-const defaultApiHost =
-  typeof window !== 'undefined' ? window.location.hostname : 'localhost';
-
-export const API_URL =
-  import.meta.env.VITE_API_URL || `http://${defaultApiHost}:8000`;
+export const API_URL = import.meta.env.VITE_API_URL || '/api';
 
 const TOKEN_KEY = 'chronos_jwt_token';
 
