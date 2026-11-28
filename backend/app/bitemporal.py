@@ -9,6 +9,7 @@ from app.schemas import (
     BitemporalCompareResult,
     ExtractedFact,
     MessageAnalysis,
+    ReconcileDecision,
     ReconcileEvent,
     RetrievedFactScore,
 )
@@ -36,11 +37,14 @@ class BitemporalMemoryService:
         cosine_sim: float,
         valid_from: datetime,
         importance: float,
-        reference_time: datetime,
+        reference_time: datetime | None,
     ) -> tuple[float, float]:
         """Compute (temporal_decay, final_score) = 0.6*Sim + 0.3*exp(-lambda*dt) + 0.1*Imp."""
-        delta_t_days = max(0.0, (reference_time - valid_from).total_seconds() / 86400.0)
-        temporal_decay = math.exp(-self.lambda_decay * delta_t_days)
+        if reference_time is None:
+            temporal_decay = 1.0
+        else:
+            delta_t_days = max(0.0, (reference_time - valid_from).total_seconds() / 86400.0)
+            temporal_decay = math.exp(-self.lambda_decay * delta_t_days)
         final_score = (0.6 * cosine_sim) + (0.3 * temporal_decay) + (0.1 * importance)
         return temporal_decay, final_score
 
@@ -60,8 +64,27 @@ class BitemporalMemoryService:
                 status_filter="ACTIVE",
                 top_k=self.top_k_conflicts,
             )
-            candidates = [fact for fact, _ in candidates_with_sim]
-            decision = self.llm.reconcile_fact(extracted.fact_text, candidates)
+            if candidates_with_sim and candidates_with_sim[0][1] >= 0.99:
+                top_fact = candidates_with_sim[0][0]
+                events.append(
+                    ReconcileEvent(
+                        action="NOOP",
+                        new_fact=extracted.fact_text,
+                        superseded_fact_id=top_fact.id,
+                        reason="Duplicado semántico exacto detectado por similitud vectorial (sin gasto de tokens).",
+                    )
+                )
+                continue
+
+            if not candidates_with_sim:
+                decision = ReconcileDecision(
+                    action="ADD",
+                    target_fact_id=None,
+                    reason="Sin hechos activos previos; insertado directamente (sin gasto de tokens).",
+                )
+            else:
+                candidates = [fact for fact, _ in candidates_with_sim]
+                decision = self.llm.reconcile_fact(extracted.fact_text, candidates)
 
             effective_valid_from = simulated_date - timedelta(
                 days=extracted.event_offset_days
@@ -167,7 +190,7 @@ class BitemporalMemoryService:
                         status_filter=None,
                         top_k=max(self.top_k_retrieval * 2, 10),
                     )
-                reference_time = simulated_date
+                reference_time = None
 
         scored: list[RetrievedFactScore] = []
         for fact, cos_sim in candidates:

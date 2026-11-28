@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -224,6 +224,7 @@ export function Index() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     const token = getStoredToken();
@@ -487,10 +488,24 @@ export function Index() {
           <div className="composer-input">
             <Sparkles size={18} />
             <textarea
+              ref={textareaRef}
               aria-label="Mensaje o pregunta"
-              placeholder="Escribe un nuevo hecho o haz una pregunta a tu memoria…"
+              placeholder="Escribe un nuevo hecho o haz una pregunta a tu memoria… (Enter para preguntar / Ctrl+Enter para guardar)"
               value={input}
               onChange={(event) => setInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== 'Enter' || event.shiftKey) return;
+                if (event.ctrlKey || event.metaKey) {
+                  event.preventDefault();
+                  void run('ingest');
+                } else if (
+                  input.trim().includes('?') ||
+                  input.trim().startsWith('¿')
+                ) {
+                  event.preventDefault();
+                  void run('query');
+                }
+              }}
             />
           </div>
           <div className="composer-bottom">
@@ -525,7 +540,10 @@ export function Index() {
               key={question}
               variant="quick"
               disabled={!!busy}
-              onClick={() => setInput(question)}
+              onClick={() => {
+                setInput(question);
+                textareaRef.current?.focus();
+              }}
             >
               {question}
               <ArrowUpRight size={11} />

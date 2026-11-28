@@ -51,14 +51,23 @@ from app.schemas import (
     UserPublic,
 )
 
-DEMO_SCENARIO_STEPS: list[tuple[int, str]] = [
+DEMO_SCENARIO_STEPS: list[tuple[int, str, list[ExtractedFact]]] = [
     (
         0,
         "Vivo en Madrid, trabajo como Backend Dev en Empresa A y mi proyecto prioritario es Alpha.",
+        [
+            ExtractedFact(fact_text="Vivo en Madrid", importance=0.8),
+            ExtractedFact(fact_text="Trabajo como Backend Dev en Empresa A", importance=0.9),
+            ExtractedFact(fact_text="Mi proyecto prioritario es Alpha", importance=0.9),
+        ],
     ),
     (
         5,
         "Me mudé a Barcelona y ahora trabajo como Tech Lead en Empresa B.",
+        [
+            ExtractedFact(fact_text="Me mudé a Barcelona", importance=0.9),
+            ExtractedFact(fact_text="Trabajo como Tech Lead en Empresa B", importance=1.0),
+        ],
     ),
 ]
 
@@ -286,9 +295,8 @@ def create_app(
         actions: list[ReconcileEvent] = []
 
         if analysis.has_facts and analysis.facts:
-            facts_with_embeddings = [
-                (fact, llm.embed(fact.fact_text)) for fact in analysis.facts
-            ]
+            embeddings = llm.embed_batch([fact.fact_text for fact in analysis.facts])
+            facts_with_embeddings = list(zip(analysis.facts, embeddings))
             baseline_inserted = baseline.ingest_facts(
                 user_id=current_user.id,
                 fact_texts_with_embeddings=[
@@ -379,17 +387,23 @@ def create_app(
     # ---------- Lovable UI Endpoints (User-Isolated + Per-User Clock) ----------
 
     def _ingest_for_user(
-        svc: AppServices, user_id: str, message: str
+        svc: AppServices,
+        user_id: str,
+        message: str,
+        preextracted: list[ExtractedFact] | None = None,
     ) -> IngestResponse:
         llm, baseline, bitemporal = _require_llm(svc)
         _, simulated_now, days_elapsed = svc.store.get_user_clock(user_id)
-        analysis = llm.analyze_message(message)
-        extracted = analysis.facts or [
-            ExtractedFact(fact_text=message.strip(), importance=0.75)
-        ]
-        extracted_with_embeddings = [
-            (fact, llm.embed(fact.fact_text)) for fact in extracted
-        ]
+        if preextracted is not None:
+            extracted = preextracted
+        else:
+            analysis = llm.analyze_message(message)
+            extracted = analysis.facts or [
+                ExtractedFact(fact_text=message.strip(), importance=0.75)
+            ]
+
+        embeddings = llm.embed_batch([fact.fact_text for fact in extracted])
+        extracted_with_embeddings = list(zip(extracted, embeddings))
         baseline_added = baseline.ingest_facts(
             user_id=user_id,
             fact_texts_with_embeddings=[
@@ -426,17 +440,22 @@ def create_app(
     ) -> QueryResponse:
         llm, baseline, bitemporal = _require_llm(svc)
         _, simulated_now, days_elapsed = svc.store.get_user_clock(current_user.id)
-        analysis = llm.analyze_message(payload.question)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_intent = pool.submit(llm.classify_query_intent, payload.question)
+            f_emb = pool.submit(llm.embed, payload.question)
+            q_intent = f_intent.result()
+            q_emb = f_emb.result()
+
         query_analysis = MessageAnalysis(
             has_facts=False,
             facts=[],
             is_question=True,
-            temporal_intent=analysis.temporal_intent,
-            days_ago_start=analysis.days_ago_start,
-            days_ago_end=analysis.days_ago_end,
-            temporal_reason=analysis.temporal_reason,
+            temporal_intent=q_intent.intent,
+            days_ago_start=q_intent.days_ago_start,
+            days_ago_end=q_intent.days_ago_end,
+            temporal_reason=q_intent.reason,
         )
-        q_emb = llm.embed(payload.question)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_base = pool.submit(
@@ -510,10 +529,10 @@ def create_app(
         _require_llm(svc)
         svc.store.reset_user_clock_and_memory(current_user.id)
         messages: list[str] = []
-        for advance_days, msg in DEMO_SCENARIO_STEPS:
+        for advance_days, msg, pre_facts in DEMO_SCENARIO_STEPS:
             if advance_days > 0:
                 svc.store.advance_user_clock(current_user.id, advance_days)
-            _ingest_for_user(svc, current_user.id, msg)
+            _ingest_for_user(svc, current_user.id, msg, preextracted=pre_facts)
             messages.append(msg)
 
         _, simulated_now, days_elapsed = svc.store.get_user_clock(current_user.id)

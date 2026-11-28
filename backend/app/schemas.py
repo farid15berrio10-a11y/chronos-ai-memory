@@ -92,6 +92,18 @@ class MessageAnalysis(BaseModel):
     )
 
 
+class QueryIntent(BaseModel):
+    """Lightweight structured output for query-only temporal classification."""
+
+    intent: TemporalIntentType = Field(
+        default="PRESENT",
+        description="PRESENT for current state; PAST for historical queries.",
+    )
+    days_ago_start: int | None = Field(default=None, ge=0)
+    days_ago_end: int | None = Field(default=None, ge=0)
+    reason: str = Field(default="Consulta sobre el estado actual.")
+
+
 class ReconcileDecision(BaseModel):
     """Structured output returned by the memory reconciler."""
 

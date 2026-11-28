@@ -354,6 +354,46 @@ class MemoryStore:
                 ).fetchall()
             return [self._row_to_fact(r) for r in rows]
 
+    @staticmethod
+    def _rank_by_cosine(
+        items: list[tuple[object, str]],
+        query_embedding: list[float],
+        top_k: int,
+    ) -> list[tuple[object, float]]:
+        """Vectorized cosine similarity ranking via a single NumPy matrix multiply."""
+        if not items:
+            return []
+
+        q = np.asarray(query_embedding, dtype=np.float32)
+        q_norm = float(np.linalg.norm(q))
+        if q_norm == 0.0:
+            return [(item, 0.0) for item, _ in items[:top_k]]
+        q_unit = q / q_norm
+
+        compatible_items: list[object] = []
+        vectors: list[list[float]] = []
+        for item, emb_json in items:
+            emb = json.loads(emb_json)
+            if len(emb) == len(query_embedding):
+                compatible_items.append(item)
+                vectors.append(emb)
+
+        if not compatible_items:
+            return []
+
+        matrix = np.asarray(vectors, dtype=np.float32)
+        norms = np.linalg.norm(matrix, axis=1)
+        sims = np.zeros(len(compatible_items), dtype=np.float32)
+        valid_mask = norms > 0.0
+        if np.any(valid_mask):
+            sims[valid_mask] = (matrix[valid_mask] @ q_unit) / norms[valid_mask]
+
+        top_indices = np.argsort(-sims)[:top_k]
+        return [
+            (compatible_items[int(idx)], max(-1.0, min(1.0, float(sims[int(idx)]))))
+            for idx in top_indices
+        ]
+
     def search_facts(
         self,
         user_id: str,
@@ -363,7 +403,7 @@ class MemoryStore:
         target_end: datetime | None = None,
         top_k: int = 5,
     ) -> list[tuple[FactRecord, float]]:
-        """Retrieve top-k user facts ranked by cosine similarity with optional temporal filter."""
+        """Retrieve top-k user facts ranked by vectorized cosine similarity."""
         with self._connect() as conn:
             if status_filter is not None:
                 rows = conn.execute(
@@ -376,10 +416,10 @@ class MemoryStore:
                     (user_id,),
                 ).fetchall()
 
-        scored: list[tuple[FactRecord, float]] = []
         t_start = to_utc(target_start) if target_start is not None else None
         t_end = to_utc(target_end) if target_end is not None else None
 
+        filtered: list[tuple[FactRecord, str]] = []
         for row in rows:
             fact = self._row_to_fact(row)
             if t_start is not None and t_end is not None:
@@ -387,13 +427,9 @@ class MemoryStore:
                     continue
                 if fact.valid_until is not None and fact.valid_until <= t_start:
                     continue
+            filtered.append((fact, row["embedding_json"]))
 
-            emb = json.loads(row["embedding_json"])
-            sim = cosine_similarity(query_embedding, emb)
-            scored.append((fact, sim))
-
-        scored.sort(key=lambda item: item[1], reverse=True)
-        return scored[:top_k]
+        return self._rank_by_cosine(filtered, query_embedding, top_k)  # type: ignore[return-value]
 
     # ---------- Baseline RAG Facts (User-Isolated) ----------
 
@@ -435,27 +471,26 @@ class MemoryStore:
     def search_baseline_facts(
         self, user_id: str, query_embedding: list[float], top_k: int = 5
     ) -> list[tuple[BaselineFactRecord, float]]:
-        """Retrieve top-k user facts from the baseline store by cosine similarity only."""
+        """Retrieve top-k user facts from the baseline store by vectorized cosine similarity."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM baseline_facts WHERE user_id = ?",
                 (user_id,),
             ).fetchall()
 
-        scored: list[tuple[BaselineFactRecord, float]] = []
-        for row in rows:
-            fact = BaselineFactRecord(
-                id=row["id"],
-                user_id=row["user_id"],
-                fact_text=row["fact_text"],
-                created_at=to_utc(datetime.fromisoformat(row["created_at"])),
+        items = [
+            (
+                BaselineFactRecord(
+                    id=row["id"],
+                    user_id=row["user_id"],
+                    fact_text=row["fact_text"],
+                    created_at=to_utc(datetime.fromisoformat(row["created_at"])),
+                ),
+                row["embedding_json"],
             )
-            emb = json.loads(row["embedding_json"])
-            sim = cosine_similarity(query_embedding, emb)
-            scored.append((fact, sim))
-
-        scored.sort(key=lambda item: item[1], reverse=True)
-        return scored[:top_k]
+            for row in rows
+        ]
+        return self._rank_by_cosine(items, query_embedding, top_k)  # type: ignore[return-value]
 
     def reset_user_memory(self, user_id: str) -> int:
         """Delete only the given user's facts and baseline_facts."""

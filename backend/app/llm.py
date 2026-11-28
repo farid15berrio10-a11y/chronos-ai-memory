@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import threading
+from collections import OrderedDict
 from typing import Protocol, TypeVar
 
 from pydantic import BaseModel
@@ -11,10 +13,34 @@ from app.schemas import (
     ExtractedFact,
     FactRecord,
     MessageAnalysis,
+    QueryIntent,
     ReconcileDecision,
 )
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+
+class _EmbeddingCache:
+    """Thread-safe bounded LRU cache for embeddings keyed by (provider, model, text)."""
+
+    def __init__(self, max_size: int = 512) -> None:
+        self._max_size = max_size
+        self._lock = threading.Lock()
+        self._store: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
+
+    def get(self, key: tuple[str, str, str]) -> list[float] | None:
+        with self._lock:
+            val = self._store.get(key)
+            if val is not None:
+                self._store.move_to_end(key)
+            return val
+
+    def put(self, key: tuple[str, str, str], vec: list[float]) -> None:
+        with self._lock:
+            self._store[key] = vec
+            self._store.move_to_end(key)
+            if len(self._store) > self._max_size:
+                self._store.popitem(last=False)
 
 
 class LLMProvider(Protocol):
@@ -25,7 +51,11 @@ class LLMProvider(Protocol):
 
     def embed(self, text: str) -> list[float]: ...
 
+    def embed_batch(self, texts: list[str]) -> list[list[float]]: ...
+
     def analyze_message(self, message: str) -> MessageAnalysis: ...
+
+    def classify_query_intent(self, question: str) -> QueryIntent: ...
 
     def reconcile_fact(
         self, new_fact: str, candidates: list[FactRecord]
@@ -42,35 +72,30 @@ class LLMProvider(Protocol):
 
 def _build_analyze_prompt(message: str) -> str:
     return (
-        "Analiza el mensaje del usuario en una sola pasada:\n"
-        "1) `has_facts`: true si el mensaje afirma hechos/cambios sobre el usuario o su contexto "
-        "(ej. mudanza, presupuesto, estado, preferencias). Si `has_facts=true`, extrae hechos atómicos breves en `facts` "
-        "con `importance` (0.0-1.0).\n"
-        "2) `is_question`: true si el usuario hace una pregunta que requiere respuesta desde memoria.\n"
-        "3) Si `is_question=true`, clasifica `temporal_intent`:\n"
-        "   - 'PRESENT': pregunta por el estado actual ('¿Presupuesto actual y dónde estoy?', '¿Dónde vivo?').\n"
-        "   - 'PAST': pregunta por el pasado ('¿Cuánto presupuesto tenía al principio?', '¿Dónde vivía hace 40 días?').\n"
-        "   Si menciona días/meses atrás, estima `days_ago_start` y `days_ago_end`.\n\n"
-        f"Mensaje:\n{message}"
+        "Extrae hechos atómicos breves (`has_facts`, `facts` con `importance` 0-1) "
+        "y detecta si hay pregunta (`is_question`, `temporal_intent`: PRESENT|PAST, "
+        "`days_ago_start`/`days_ago_end` si menciona días/meses atrás).\n"
+        f"Mensaje: {message}"
+    )
+
+
+def _build_query_intent_prompt(question: str) -> str:
+    return (
+        "Clasifica la pregunta: PRESENT (estado actual) o PAST (estado pasado, "
+        "estima `days_ago_start`/`days_ago_end` si indica tiempo atrás).\n"
+        f"Pregunta: {question}"
     )
 
 
 def _build_reconcile_prompt(new_fact: str, candidates: list[FactRecord]) -> str:
     candidates_text = "\n".join(
-        f"- id={c.id} | valid_from={c.valid_from.date()} | fact={c.fact_text}"
+        f"- id={c.id} ({c.valid_from.date()}): {c.fact_text}"
         for c in candidates
     )
     return (
-        "Reconciliador bi-temporal. Compara NUEVO HECHO contra HECHOS ACTIVOS y elige UNA acción:\n"
-        "- INVALIDATE: reemplaza/actualiza/contradice un hecho activo (indica su `target_fact_id` exacto).\n"
-        "- NOOP: duplicado exacto de un hecho activo.\n"
-        "- ADD: hecho nuevo sin contradicción.\n\n"
-        "Ejemplos:\n"
-        "- Activo 'Vive en Bogotá' vs Nuevo 'Canceló Bogotá y se quedó en Cartagena' -> INVALIDATE\n"
-        "- Activo 'Presupuesto $5,000' vs Nuevo 'Recortaron presupuesto a $2,000' -> INVALIDATE\n"
-        "- Activo 'Vive en Bogotá' vs Nuevo 'Presupuesto $5,000' -> ADD\n\n"
-        f"NUEVO HECHO: {new_fact}\n"
-        f"HECHOS ACTIVOS:\n{candidates_text}"
+        "Reconciliador bi-temporal. Elige INVALIDATE (indica `target_fact_id` si actualiza/contradice), "
+        "NOOP (duplicado) o ADD (complementario).\n"
+        f"NUEVO: {new_fact}\nACTIVOS:\n{candidates_text}"
     )
 
 
@@ -79,17 +104,24 @@ def _build_answer_prompt(
 ) -> str:
     facts_block = "\n".join(f"- {f}" for f in context_facts)
     return (
-        f"Motor '{mode_label}'. Fecha simulada: {simulated_date_iso}.\n"
-        "Responde en 1-2 oraciones directas usando SOLO los hechos recuperados. "
-        "Si hay contradicciones entre los hechos recuperados, indícalas sin adivinar.\n\n"
-        f"Hechos:\n{facts_block}\n\nPregunta: {question}"
+        f"Motor {mode_label} | Fecha: {simulated_date_iso}. "
+        "Responde en 1-2 oraciones usando SOLO estos hechos (si hay contradicciones, señálalas):\n"
+        f"{facts_block}\nPregunta: {question}"
     )
 
 
 class _StructuredProviderMixin:
-    """Shared high-level memory pipeline built on structured + text generation."""
+    """Shared high-level pipeline + cached batch embeddings."""
 
     is_mock = False
+    provider_name: str
+    embedding_model: str
+
+    def __init__(self) -> None:
+        self._embed_cache = _EmbeddingCache()
+
+    def _embed_batch_remote(self, texts: list[str]) -> list[list[float]]:
+        raise NotImplementedError
 
     def _generate_structured(self, prompt: str, schema: type[SchemaT]) -> SchemaT:
         raise NotImplementedError
@@ -97,10 +129,43 @@ class _StructuredProviderMixin:
     def _generate_text(self, prompt: str) -> str:
         raise NotImplementedError
 
+    def embed(self, text: str) -> list[float]:
+        return self.embed_batch([text])[0]
+
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+
+        results: list[list[float] | None] = [None] * len(texts)
+        missing_indices: list[int] = []
+        missing_texts: list[str] = []
+
+        for idx, text in enumerate(texts):
+            cached = self._embed_cache.get((self.provider_name, self.embedding_model, text))
+            if cached is not None:
+                results[idx] = cached
+            else:
+                missing_indices.append(idx)
+                missing_texts.append(text)
+
+        if missing_texts:
+            fetched = self._embed_batch_remote(missing_texts)
+            for idx, text, vec in zip(missing_indices, missing_texts, fetched):
+                self._embed_cache.put((self.provider_name, self.embedding_model, text), vec)
+                results[idx] = vec
+
+        return [vec for vec in results if vec is not None]
+
     def analyze_message(self, message: str) -> MessageAnalysis:
         return self._generate_structured(
             _build_analyze_prompt(message),
             MessageAnalysis,
+        )
+
+    def classify_query_intent(self, question: str) -> QueryIntent:
+        return self._generate_structured(
+            _build_query_intent_prompt(question),
+            QueryIntent,
         )
 
     def reconcile_fact(
@@ -138,23 +203,26 @@ class OpenAILLMProvider(_StructuredProviderMixin):
     provider_name = "openai"
 
     def __init__(self, api_key: str, model: str, embedding_model: str) -> None:
+        super().__init__()
         from openai import OpenAI
 
         self.client = OpenAI(api_key=api_key, timeout=20.0)
         self.model = model
         self.embedding_model = embedding_model
 
-    def embed(self, text: str) -> list[float]:
+    def _embed_batch_remote(self, texts: list[str]) -> list[list[float]]:
         response = self.client.embeddings.create(
             model=self.embedding_model,
-            input=text,
+            input=texts,
         )
-        return list(response.data[0].embedding)
+        ordered = sorted(response.data, key=lambda item: item.index)
+        return [list(item.embedding) for item in ordered]
 
     def _generate_structured(self, prompt: str, schema: type[SchemaT]) -> SchemaT:
         completion = self.client.beta.chat.completions.parse(
             model=self.model,
             temperature=0.0,
+            max_tokens=260,
             messages=[{"role": "user", "content": prompt}],
             response_format=schema,
         )
@@ -166,24 +234,27 @@ class OpenAILLMProvider(_StructuredProviderMixin):
     def _generate_text(self, prompt: str) -> str:
         completion = self.client.chat.completions.create(
             model=self.model,
+            temperature=0.2,
+            max_tokens=160,
             messages=[{"role": "user", "content": prompt}],
         )
         return completion.choices[0].message.content or ""
 
 
 class GeminiLLMProvider(_StructuredProviderMixin):
-    """Google Gemini API provider with strict Pydantic structured outputs."""
+    """Google Gemini API provider tuned for low-token, low-latency Flash responses."""
 
     provider_name = "gemini"
 
     def __init__(self, api_key: str, model: str, embedding_model: str) -> None:
+        super().__init__()
         from google import genai
 
         self.client = genai.Client(api_key=api_key, http_options={"timeout": 20000})
         self.model = model
         self.embedding_model = embedding_model
 
-    def embed(self, text: str) -> list[float]:
+    def _embed_batch_remote(self, texts: list[str]) -> list[list[float]]:
         candidates = [self.embedding_model]
         for fallback in ("gemini-embedding-001", "text-embedding-004"):
             if fallback not in candidates:
@@ -194,10 +265,10 @@ class GeminiLLMProvider(_StructuredProviderMixin):
             try:
                 response = self.client.models.embed_content(
                     model=model_name,
-                    contents=text,
+                    contents=texts,
                 )
                 self.embedding_model = model_name
-                return list(response.embeddings[0].values)
+                return [list(emb.values) for emb in response.embeddings]
             except Exception as exc:
                 last_err = exc
                 if "404" in str(exc) or "NOT_FOUND" in str(exc):
@@ -205,7 +276,33 @@ class GeminiLLMProvider(_StructuredProviderMixin):
                 raise
         raise RuntimeError(f"No Gemini embedding model succeeded: {last_err}")
 
-    def _generate_content(self, contents: str, config: object | None = None):
+    def _build_config(
+        self,
+        *,
+        max_output_tokens: int,
+        schema: type[SchemaT] | None = None,
+        use_thinking_zero: bool = True,
+    ):
+        from google.genai import types
+
+        kwargs: dict[str, object] = {
+            "temperature": 0.0 if schema is not None else 0.2,
+            "max_output_tokens": max_output_tokens,
+        }
+        if schema is not None:
+            kwargs["response_mime_type"] = "application/json"
+            kwargs["response_schema"] = schema
+        if use_thinking_zero:
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        return types.GenerateContentConfig(**kwargs)
+
+    def _generate_content(
+        self,
+        contents: str,
+        *,
+        max_output_tokens: int,
+        schema: type[SchemaT] | None = None,
+    ):
         candidates = [self.model]
         for fallback in (
             "gemini-3.5-flash-lite",
@@ -218,49 +315,56 @@ class GeminiLLMProvider(_StructuredProviderMixin):
 
         last_err: Exception | None = None
         for model_name in candidates:
-            try:
-                response = self.client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=config,
-                )
-                self.model = model_name
-                return response
-            except Exception as exc:
-                last_err = exc
-                msg = str(exc)
-                if any(
-                    code in msg
-                    for code in (
-                        "404",
-                        "NOT_FOUND",
-                        "503",
-                        "UNAVAILABLE",
-                        "429",
-                        "504",
-                        "DEADLINE_EXCEEDED",
-                        "500",
+            for use_thinking_zero in (True, False):
+                try:
+                    config = self._build_config(
+                        max_output_tokens=max_output_tokens,
+                        schema=schema,
+                        use_thinking_zero=use_thinking_zero,
                     )
-                ):
-                    continue
-                raise
+                    response = self.client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=config,
+                    )
+                    self.model = model_name
+                    return response
+                except Exception as exc:
+                    last_err = exc
+                    msg = str(exc)
+                    if use_thinking_zero and "thinking" in msg.lower():
+                        continue
+                    if any(
+                        code in msg
+                        for code in (
+                            "404",
+                            "NOT_FOUND",
+                            "503",
+                            "UNAVAILABLE",
+                            "429",
+                            "504",
+                            "DEADLINE_EXCEEDED",
+                            "500",
+                        )
+                    ):
+                        break
+                    raise
         raise RuntimeError(f"All Gemini generation models failed: {last_err}")
 
     def _generate_structured(self, prompt: str, schema: type[SchemaT]) -> SchemaT:
-        from google.genai import types
-
         response = self._generate_content(
             contents=prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                response_mime_type="application/json",
-                response_schema=schema,
-            ),
+            max_output_tokens=240,
+            schema=schema,
         )
         return schema.model_validate_json(response.text)
 
     def _generate_text(self, prompt: str) -> str:
-        response = self._generate_content(contents=prompt)
+        response = self._generate_content(
+            contents=prompt,
+            max_output_tokens=160,
+            schema=None,
+        )
         return response.text or ""
 
 
@@ -277,11 +381,20 @@ class FallbackLLMProvider:
     def embed(self, text: str) -> list[float]:
         return self.primary.embed(text)
 
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        return self.primary.embed_batch(texts)
+
     def analyze_message(self, message: str) -> MessageAnalysis:
         try:
             return self.primary.analyze_message(message)
         except Exception:
             return self.fallback.analyze_message(message)
+
+    def classify_query_intent(self, question: str) -> QueryIntent:
+        try:
+            return self.primary.classify_query_intent(question)
+        except Exception:
+            return self.fallback.classify_query_intent(question)
 
     def reconcile_fact(
         self, new_fact: str, candidates: list[FactRecord]
@@ -355,13 +468,11 @@ class MockLLMProvider:
             vec = [v / norm for v in vec]
         return vec
 
-    def analyze_message(self, message: str) -> MessageAnalysis:
-        trimmed = message.strip()
-        lowered = trimmed.lower()
-        is_q = "?" in trimmed or "¿" in trimmed or lowered.startswith(
-            ("cual", "cuál", "donde", "dónde", "cuanto", "cuánto", "que ", "qué ")
-        )
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        return [self.embed(t) for t in texts]
 
+    def classify_query_intent(self, question: str) -> QueryIntent:
+        lowered = question.strip().lower()
         past_markers = (
             "principio", "inicial", "antes", "anterior", "tenía", "tenia",
             "vivía", "vivia", "trabajaba", "hace ", "pasado",
@@ -375,19 +486,34 @@ class MockLLMProvider:
             days_start = d + 5
             days_end = max(0, d - 5)
 
+        return QueryIntent(
+            intent="PAST" if is_past else "PRESENT",
+            days_ago_start=days_start,
+            days_ago_end=days_end,
+            reason=(
+                "Consulta histórica sobre estado previo."
+                if is_past
+                else "Consulta sobre el estado actual."
+            ),
+        )
+
+    def analyze_message(self, message: str) -> MessageAnalysis:
+        trimmed = message.strip()
+        lowered = trimmed.lower()
+        is_q = "?" in trimmed or "¿" in trimmed or lowered.startswith(
+            ("cual", "cuál", "donde", "dónde", "cuanto", "cuánto", "que ", "qué ")
+        )
+
         if is_q:
+            q_intent = self.classify_query_intent(trimmed)
             return MessageAnalysis(
                 has_facts=False,
                 facts=[],
                 is_question=True,
-                temporal_intent="PAST" if is_past else "PRESENT",
-                days_ago_start=days_start,
-                days_ago_end=days_end,
-                temporal_reason=(
-                    "Consulta histórica sobre estado previo."
-                    if is_past
-                    else "Consulta sobre el estado actual."
-                ),
+                temporal_intent=q_intent.intent,
+                days_ago_start=q_intent.days_ago_start,
+                days_ago_end=q_intent.days_ago_end,
+                temporal_reason=q_intent.reason,
             )
 
         # Statement with facts (preserve numeric commas like $5,000)

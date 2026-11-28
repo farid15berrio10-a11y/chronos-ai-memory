@@ -270,3 +270,30 @@ def test_lovable_endpoints_are_user_isolated_with_per_user_clock() -> None:
     reset_a = client.post("/demo/reset", headers=headers_a)
     assert reset_a.status_code == 200
     assert reset_a.json()["days_elapsed"] == 0
+
+
+def test_exact_duplicate_skips_reconciler_llm_call() -> None:
+    from app.bitemporal import BitemporalMemoryService
+    from app.schemas import ExtractedFact
+
+    class CountingLLM(MockLLMProvider):
+        reconcile_calls = 0
+
+        def reconcile_fact(self, new_fact, candidates):
+            self.reconcile_calls += 1
+            return super().reconcile_fact(new_fact, candidates)
+
+    store = MemoryStore(db_path=":memory:")
+    llm = CountingLLM()
+    service = BitemporalMemoryService(store=store, llm=llm)
+    user = store.create_user("dup_u", "dup@example.com", "hash")
+    t0 = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+
+    fact = ExtractedFact(fact_text="Vivo en Madrid", importance=0.8)
+    emb = llm.embed(fact.fact_text)
+    service.write_facts(user.id, [(fact, emb)], t0)
+    assert llm.reconcile_calls == 0
+
+    events = service.write_facts(user.id, [(fact, emb)], t0)
+    assert events[0].action == "NOOP"
+    assert llm.reconcile_calls == 0
