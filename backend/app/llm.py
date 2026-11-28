@@ -81,8 +81,8 @@ def _build_analyze_prompt(message: str) -> str:
 
 def _build_query_intent_prompt(question: str) -> str:
     return (
-        "Clasifica la pregunta: PRESENT (estado actual) o PAST (estado pasado, "
-        "estima `days_ago_start`/`days_ago_end` si indica tiempo atrás).\n"
+        "Clasifica la pregunta: PRESENT (estado actual) o PAST (estado pasado). "
+        "Si menciona 'hace N días', pon days_ago_start=N y days_ago_end=N (ej. 'hace 48 días' -> 48 y 48; 'hace un mes' -> 35 y 25).\n"
         f"Pregunta: {question}"
     )
 
@@ -105,7 +105,8 @@ def _build_answer_prompt(
     facts_block = "\n".join(f"- {f}" for f in context_facts)
     return (
         f"Motor {mode_label} | Fecha: {simulated_date_iso}. "
-        "Responde en 1-2 oraciones usando SOLO estos hechos (si hay contradicciones, señálalas):\n"
+        "Responde en 1-2 oraciones usando SOLO estos hechos y sus ventanas de vigencia (desde/hasta). "
+        "Solo indica contradicción si dos hechos incompatibles aplican al mismo instante sin fecha de cierre:\n"
         f"{facts_block}\nPregunta: {question}"
     )
 

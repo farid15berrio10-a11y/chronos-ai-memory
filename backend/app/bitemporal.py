@@ -217,12 +217,18 @@ class BitemporalMemoryService:
         scored.sort(key=lambda item: item.final_score, reverse=True)
         top_hits = scored[: self.top_k_retrieval]
 
+        context_facts = []
+        for hit in top_hits:
+            window = (
+                f"desde {hit.valid_from.date()} hasta {hit.valid_until.date()}"
+                if hit.valid_until
+                else f"desde {hit.valid_from.date()} (vigente)"
+            )
+            context_facts.append(f"{hit.fact_text} [{hit.status}, {window}]")
+
         answer = self.llm.generate_answer(
             question=question,
-            context_facts=[
-                f"{hit.fact_text} (estado={hit.status}, vigente desde {hit.valid_from.date()})"
-                for hit in top_hits
-            ],
+            context_facts=context_facts,
             mode_label="Memoria Bi-Temporal",
             simulated_date_iso=simulated_date.date().isoformat(),
         )
