@@ -196,5 +196,6 @@ class HealthResponse(BaseModel):
 
     status: str
     mock_mode: bool
+    provider: str = "unconfigured"
     simulated_now: datetime
     days_elapsed: int

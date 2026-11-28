@@ -9,7 +9,13 @@ from app.baseline import BaselineRAGService
 from app.bitemporal import BitemporalMemoryService
 from app.config import Settings, get_settings
 from app.database import MemoryStore
-from app.llm import GeminiLLMProvider, LLMProvider, MockLLMProvider
+from app.llm import (
+    FallbackLLMProvider,
+    GeminiLLMProvider,
+    LLMProvider,
+    MockLLMProvider,
+    OpenAILLMProvider,
+)
 from app.schemas import (
     FactsResponse,
     HealthResponse,
@@ -46,12 +52,41 @@ def _build_services(
     if llm is None:
         if settings.use_mock_llm:
             llm = MockLLMProvider()
-        elif settings.gemini_api_key.strip():
-            llm = GeminiLLMProvider(
-                api_key=settings.gemini_api_key.strip(),
-                model=settings.gemini_model,
-                embedding_model=settings.gemini_embedding_model,
+        else:
+            openai_provider = (
+                OpenAILLMProvider(
+                    api_key=settings.openai_api_key.strip(),
+                    model=settings.openai_model,
+                    embedding_model=settings.openai_embedding_model,
+                )
+                if settings.openai_api_key.strip()
+                else None
             )
+            gemini_provider = (
+                GeminiLLMProvider(
+                    api_key=settings.gemini_api_key.strip(),
+                    model=settings.gemini_model,
+                    embedding_model=settings.gemini_embedding_model,
+                )
+                if settings.gemini_api_key.strip()
+                else None
+            )
+
+            pref = settings.llm_provider.strip().lower()
+            if pref == "openai" and openai_provider is not None:
+                llm = (
+                    FallbackLLMProvider(openai_provider, gemini_provider)
+                    if gemini_provider is not None
+                    else openai_provider
+                )
+            elif gemini_provider is not None:
+                llm = (
+                    FallbackLLMProvider(gemini_provider, openai_provider)
+                    if openai_provider is not None
+                    else gemini_provider
+                )
+            else:
+                llm = openai_provider
 
     baseline = (
         BaselineRAGService(active_store, llm, top_k=settings.top_k_retrieval)
@@ -145,6 +180,7 @@ def create_app(
         return HealthResponse(
             status="ok",
             mock_mode=svc.llm.is_mock if svc.llm is not None else False,
+            provider=svc.llm.provider_name if svc.llm is not None else "unconfigured",
             simulated_now=simulated_now,
             days_elapsed=days_elapsed,
         )

@@ -132,3 +132,21 @@ def test_seed_and_reset_endpoints() -> None:
     facts = client.get("/facts").json()
     assert facts["active_count"] == 0
     assert facts["superseded_count"] == 0
+
+
+def test_fallback_provider_uses_secondary_on_generation_failure() -> None:
+    from app.llm import FallbackLLMProvider
+
+    class FailingPrimary(MockLLMProvider):
+        provider_name = "primary"
+
+        def extract_facts(self, message: str):
+            raise RuntimeError("503 overloaded")
+
+    secondary = MockLLMProvider()
+    secondary.provider_name = "secondary"
+    combo = FallbackLLMProvider(primary=FailingPrimary(), fallback=secondary)
+    assert combo.provider_name == "primary+secondary"
+    facts = combo.extract_facts("Vivo en Madrid.")
+    assert len(facts) == 1
+    assert "Madrid" in facts[0].fact_text
