@@ -253,6 +253,7 @@ class GeminiLLMProvider(_StructuredProviderMixin):
         self.client = genai.Client(api_key=api_key, http_options={"timeout": 20000})
         self.model = model
         self.embedding_model = embedding_model
+        self._supports_thinking_zero = True
 
     def _embed_batch_remote(self, texts: list[str]) -> list[list[float]]:
         candidates = [self.embedding_model]
@@ -314,11 +315,15 @@ class GeminiLLMProvider(_StructuredProviderMixin):
                 candidates.append(fallback)
 
         last_err: Exception | None = None
+        thinking_attempts = (True, False) if self._supports_thinking_zero else (False,)
         for model_name in candidates:
-            for use_thinking_zero in (True, False):
+            for use_thinking_zero in thinking_attempts:
                 try:
+                    effective_max_tokens = (
+                        max_output_tokens if use_thinking_zero else max(max_output_tokens, 600)
+                    )
                     config = self._build_config(
-                        max_output_tokens=max_output_tokens,
+                        max_output_tokens=effective_max_tokens,
                         schema=schema,
                         use_thinking_zero=use_thinking_zero,
                     )
@@ -332,7 +337,12 @@ class GeminiLLMProvider(_StructuredProviderMixin):
                 except Exception as exc:
                     last_err = exc
                     msg = str(exc)
-                    if use_thinking_zero and "thinking" in msg.lower():
+                    if use_thinking_zero and (
+                        "thinking" in msg.lower()
+                        or "400" in msg
+                        or "INVALID_ARGUMENT" in msg
+                    ):
+                        self._supports_thinking_zero = False
                         continue
                     if any(
                         code in msg
