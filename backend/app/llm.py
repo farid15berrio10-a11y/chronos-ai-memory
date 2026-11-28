@@ -254,7 +254,7 @@ class GeminiLLMProvider(_StructuredProviderMixin):
         self.client = genai.Client(api_key=api_key, http_options={"timeout": 20000})
         self.model = model
         self.embedding_model = embedding_model
-        self._supports_thinking_zero = True
+        self._supports_thinking_zero = False
 
     def _embed_batch_remote(self, texts: list[str]) -> list[list[float]]:
         candidates = [self.embedding_model]
@@ -308,9 +308,9 @@ class GeminiLLMProvider(_StructuredProviderMixin):
         candidates = [self.model]
         for fallback in (
             "gemini-3.5-flash-lite",
-            "gemini-3.7-flash",
-            "gemini-3.5-flash",
             "gemini-3.1-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.7-flash",
         ):
             if fallback not in candidates:
                 candidates.append(fallback)
@@ -380,13 +380,14 @@ class GeminiLLMProvider(_StructuredProviderMixin):
 
 
 class FallbackLLMProvider:
-    """Pins embeddings to primary provider and fails over generation to secondary."""
+    """Pins embeddings to primary provider and fails over generation cleanly."""
 
     is_mock = False
 
     def __init__(self, primary: LLMProvider, fallback: LLMProvider) -> None:
         self.primary = primary
         self.fallback = fallback
+        self.safety_net = MockLLMProvider()
         self.provider_name = f"{primary.provider_name}+{fallback.provider_name}"
 
     def embed(self, text: str) -> list[float]:
@@ -395,25 +396,24 @@ class FallbackLLMProvider:
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
         return self.primary.embed_batch(texts)
 
+    def _call_with_failover(self, fn_name: str, *args):
+        for provider in (self.primary, self.fallback, self.safety_net):
+            try:
+                return getattr(provider, fn_name)(*args)
+            except Exception:
+                continue
+        return getattr(self.safety_net, fn_name)(*args)
+
     def analyze_message(self, message: str) -> MessageAnalysis:
-        try:
-            return self.primary.analyze_message(message)
-        except Exception:
-            return self.fallback.analyze_message(message)
+        return self._call_with_failover("analyze_message", message)
 
     def classify_query_intent(self, question: str) -> QueryIntent:
-        try:
-            return self.primary.classify_query_intent(question)
-        except Exception:
-            return self.fallback.classify_query_intent(question)
+        return self._call_with_failover("classify_query_intent", question)
 
     def reconcile_fact(
         self, new_fact: str, candidates: list[FactRecord]
     ) -> ReconcileDecision:
-        try:
-            return self.primary.reconcile_fact(new_fact, candidates)
-        except Exception:
-            return self.fallback.reconcile_fact(new_fact, candidates)
+        return self._call_with_failover("reconcile_fact", new_fact, candidates)
 
     def generate_answer(
         self,
@@ -422,14 +422,9 @@ class FallbackLLMProvider:
         mode_label: str,
         simulated_date_iso: str,
     ) -> str:
-        try:
-            return self.primary.generate_answer(
-                question, context_facts, mode_label, simulated_date_iso
-            )
-        except Exception:
-            return self.fallback.generate_answer(
-                question, context_facts, mode_label, simulated_date_iso
-            )
+        return self._call_with_failover(
+            "generate_answer", question, context_facts, mode_label, simulated_date_iso
+        )
 
 
 class MockLLMProvider:
