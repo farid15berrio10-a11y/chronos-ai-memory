@@ -96,8 +96,11 @@ def _build_services(
                     if openai_provider is not None
                     else gemini_provider
                 )
-            else:
+            elif openai_provider is not None:
                 llm = openai_provider
+            else:
+                # Zero-config fallback so judges cloning the repo can run the full demo without keys.
+                llm = MockLLMProvider()
 
     baseline = (
         BaselineRAGService(active_store, llm, top_k=settings.top_k_retrieval)
@@ -157,7 +160,11 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=active_settings.get_cors_origins(),
-        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$",
+        allow_origin_regex=(
+            r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|"
+            r"172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$"
+            r"|^https://[a-z0-9-]+\.(onrender\.com|vercel\.app|trycloudflare\.com|ngrok-free\.app)$"
+        ),
         allow_credentials=True,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],

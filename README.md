@@ -34,18 +34,22 @@ chronos-ai-memory/
 
 ## Arranque Rápido
 
-### Opción A — Docker / Podman (Todo empaquetado con dependencias)
-```bash
-cp backend/.env.example backend/.env
-# Agrega tu GEMINI_API_KEY (u OPENAI_API_KEY) en backend/.env
+### Opción A — Docker / Podman (Listo para Jueces, Cero Configuración)
+Funciona inmediatamente **sin necesidad de crear archivos `.env` ni API keys** (arranca en modo demo local determinista si no detecta claves, o usa Gemini/OpenAI reales si se las pasas):
 
-# Con Docker:
+```bash
+# Modo cero configuración (ideal para evaluar / jueces):
 docker compose up --build
+
+# Modo con API keys reales (Gemini / OpenAI en backend/.env):
+docker compose --env-file backend/.env up --build
 
 # Con Podman (Fedora/Linux):
 podman-compose up --build
+# o con claves reales:
+podman-compose --env-file backend/.env up --build
 ```
-Abre `http://localhost:5173` (frontend) y `http://localhost:8000/docs` (API).
+Abre `http://localhost:5173` (puedes usar el botón **"Acceso Rápido para Jueces (demo_juez)"** o crear tu cuenta). Documentación API: `http://localhost:8000/docs`.
 
 ### Opción B — Local sin contenedores
 

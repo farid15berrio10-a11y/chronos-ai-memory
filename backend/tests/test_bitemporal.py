@@ -217,3 +217,20 @@ def test_fallback_provider_uses_secondary_on_generation_failure() -> None:
     analysis = combo.analyze_message("Me mudo a Bogotá.")
     assert analysis.has_facts is True
     assert any("Bogotá" in f.fact_text for f in analysis.facts)
+
+
+def test_zero_config_defaults_to_mock_provider_when_no_api_keys() -> None:
+    store = MemoryStore(db_path=":memory:")
+    settings = Settings(
+        openai_api_key="",
+        gemini_api_key="",
+        use_mock_llm=False,
+        jwt_secret="test-secret-for-pytest-only-32-chars",
+    )
+    app = create_app(settings=settings, store=store)
+    client = TestClient(app)
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["mock_mode"] is True
+    assert health.json()["provider"] == "mock"

@@ -6,10 +6,18 @@ services:
     container_name: chronos-backend
     ports:
       - "8000:8000"
-    env_file:
-      - ./backend/.env
     environment:
       - DB_PATH=/data/chronos_mem.db
+      - LLM_PROVIDER=${LLM_PROVIDER:-auto}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.5-flash}
+      - GEMINI_EMBEDDING_MODEL=${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - OPENAI_EMBEDDING_MODEL=${OPENAI_EMBEDDING_MODEL:-text-embedding-3-small}
+      - JWT_SECRET=${JWT_SECRET:-chronos-hackathon-demo-jwt-secret-key}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      - USE_MOCK_LLM=${USE_MOCK_LLM:-false}
     volumes:
       - chronos_data:/data
     restart: unless-stopped

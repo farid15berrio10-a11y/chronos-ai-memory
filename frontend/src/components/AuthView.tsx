@@ -44,6 +44,35 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
     }
   }
 
+  async function handleDemoAccess() {
+    if (loading) return;
+    setLoading(true);
+    setError(null);
+    try {
+      try {
+        const res = await loginUser('demo_juez', 'demo1234');
+        setStoredToken(res.access_token);
+        onAuthenticated(res.user);
+      } catch {
+        const res = await registerUser(
+          'demo_juez',
+          'demo@chronosmem.local',
+          'demo1234',
+        );
+        setStoredToken(res.access_token);
+        onAuthenticated(res.user);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo conectar con el backend.',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
   return (
     <div className="auth-shell">
       <div className="auth-card">
@@ -162,6 +191,15 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
               : mode === 'register'
                 ? 'Crear Cuenta y Entrar'
                 : 'Entrar al Laboratorio'}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={loading}
+            onClick={handleDemoAccess}
+            className="auth-submit"
+          >
+            Acceso Rápido para Jueces (demo_juez)
           </Button>
         </form>
 
