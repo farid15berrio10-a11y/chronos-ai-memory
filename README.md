@@ -34,6 +34,21 @@ chronos-ai-memory/
 
 ## Arranque Rápido
 
+### Opción A — Docker / Podman (Todo empaquetado con dependencias)
+```bash
+cp backend/.env.example backend/.env
+# Agrega tu GEMINI_API_KEY (u OPENAI_API_KEY) en backend/.env
+
+# Con Docker:
+docker compose up --build
+
+# Con Podman (Fedora/Linux):
+podman-compose up --build
+```
+Abre `http://localhost:5173` (frontend) y `http://localhost:8000/docs` (API).
+
+### Opción B — Local sin contenedores
+
 ```bash
 # 1. Backend
 cd backend
