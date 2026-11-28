@@ -4,10 +4,10 @@ from datetime import datetime, timedelta, timezone
 
 import bcrypt
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.config import Settings, get_settings
+from app.config import Settings
 from app.schemas import UserPublic
 
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -66,23 +66,29 @@ def decode_access_token(token: str, settings: Settings) -> str:
         ) from exc
 
 
-def extract_bearer_token(
+def extract_auth_credential(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
-) -> str:
-    """FastAPI dependency extracting the raw Bearer JWT string."""
-    if credentials is None or credentials.scheme.lower() != "bearer":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Debes iniciar sesión para acceder a la memoria.",
-        )
-    return credentials.credentials
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> tuple[str, str]:
+    """Extract either a `cm_live_...` API key or a Bearer JWT token."""
+    if x_api_key and x_api_key.strip().startswith("cm_live_"):
+        return ("api_key", x_api_key.strip())
+    if credentials is not None and credentials.scheme.lower() == "bearer":
+        raw = credentials.credentials.strip()
+        if raw.startswith("cm_live_"):
+            return ("api_key", raw)
+        return ("jwt", raw)
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Autenticación requerida (JWT o API Key `cm_live_...`).",
+    )
 
 
 def ensure_user_exists(user: UserPublic | None) -> UserPublic:
-    """Guard ensuring token subject still maps to an existing user."""
+    """Guard ensuring token/API key maps to an existing user."""
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Usuario no encontrado o sesión inválida.",
+            detail="Credencial inválida o usuario no encontrado.",
         )
     return user

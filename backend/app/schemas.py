@@ -303,3 +303,77 @@ class HealthResponse(BaseModel):
     status: str
     mock_mode: bool
     provider: str = "unconfigured"
+
+
+# ---------- External AI Chat Connectors & API Keys ----------
+
+class ApiKeyCreateResponse(BaseModel):
+    """Returned once when a user creates or rotates their personal API key."""
+
+    api_key: str
+    key_preview: str
+    created_at: datetime
+
+
+class ApiKeyMetaResponse(BaseModel):
+    """Non-sensitive metadata for an existing API key."""
+
+    has_key: bool
+    key_preview: str | None = None
+    created_at: datetime | None = None
+
+
+class RememberRequest(BaseModel):
+    """External AI chat pushes conversation/message to memorize essential facts."""
+
+    message: str = Field(..., min_length=1, max_length=4000)
+    simulated_date: datetime | None = None
+
+
+class RememberResponse(BaseModel):
+    """Facts extracted and reconciled by ChronosMem."""
+
+    simulated_now: datetime
+    extracted_facts: list[ExtractedFact]
+    actions: list[ReconcileEvent]
+
+
+class RecallRequest(BaseModel):
+    """External AI chat queries memory for relevant facts before answering."""
+
+    question: str = Field(..., min_length=1, max_length=2000)
+    simulated_date: datetime | None = None
+
+
+class RecallResponse(BaseModel):
+    """Relevant bi-temporal facts + ready-to-inject context block."""
+
+    simulated_now: datetime
+    temporal_intent: TemporalIntentType
+    temporal_reason: str
+    context_block: str
+    facts: list[RetrievedFactScore]
+
+
+class ContextExportResponse(BaseModel):
+    """Compact system prompt snapshot of essential active facts for any AI chat."""
+
+    simulated_now: datetime
+    active_count: int
+    system_prompt: str
+    facts: list[FactRecord]
+
+
+class ChatCompletionMessage(BaseModel):
+    """OpenAI-compatible chat message."""
+
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
+class ChatCompletionRequest(BaseModel):
+    """OpenAI-compatible /v1/chat/completions payload."""
+
+    model: str = "chronos-mem"
+    messages: list[ChatCompletionMessage] = Field(..., min_length=1)
+    temperature: float | None = None

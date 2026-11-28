@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import secrets
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -119,6 +121,15 @@ class MemoryStore:
                     user_id TEXT PRIMARY KEY,
                     base_time TEXT NOT NULL,
                     simulated_now TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS api_keys (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL UNIQUE,
+                    key_hash TEXT NOT NULL UNIQUE,
+                    key_preview TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
                     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
                 """
@@ -248,6 +259,57 @@ class MemoryStore:
                 (email.strip(),),
             ).fetchone()
         return u_row is not None, e_row is not None
+
+    # ---------- User API Keys (External AI Chat Connectors) ----------
+
+    def create_or_rotate_api_key(self, user_id: str) -> tuple[str, str, datetime]:
+        """Generate a new personal `cm_live_...` API key (storing only SHA-256 hash)."""
+        raw_key = f"cm_live_{secrets.token_urlsafe(24)}"
+        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        key_preview = f"{raw_key[:14]}...{raw_key[-4:]}"
+        created_at = datetime.now(timezone.utc)
+        key_id = str(uuid.uuid4())[:8]
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO api_keys (id, user_id, key_hash, key_preview, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    id = excluded.id,
+                    key_hash = excluded.key_hash,
+                    key_preview = excluded.key_preview,
+                    created_at = excluded.created_at
+                """,
+                (key_id, user_id, key_hash, key_preview, created_at.isoformat()),
+            )
+        return raw_key, key_preview, created_at
+
+    def get_api_key_meta(self, user_id: str) -> tuple[str, datetime] | None:
+        """Return (key_preview, created_at) for user_id if a key exists."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT key_preview, created_at FROM api_keys WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return row["key_preview"], to_utc(datetime.fromisoformat(row["created_at"]))
+
+    def get_user_by_api_key(self, raw_key: str) -> UserPublic | None:
+        """Resolve an external `cm_live_...` API key to its owning UserPublic."""
+        key_hash = hashlib.sha256(raw_key.strip().encode("utf-8")).hexdigest()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT u.id, u.username, u.email, u.created_at
+                FROM api_keys k
+                JOIN users u ON u.id = k.user_id
+                WHERE k.key_hash = ?
+                """,
+                (key_hash,),
+            ).fetchone()
+        return self._row_to_user(row) if row is not None else None
 
     # ---------- Bi-temporal Facts (User-Isolated) ----------
 

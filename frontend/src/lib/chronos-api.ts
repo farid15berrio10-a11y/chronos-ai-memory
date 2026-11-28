@@ -210,6 +210,36 @@ export function resetDemo(): Promise<ClockState> {
   });
 }
 
+export interface ApiKeyMeta {
+  has_key: boolean;
+  key_preview?: string | null;
+  created_at?: string | null;
+}
+
+export interface ApiKeyCreated {
+  api_key: string;
+  key_preview: string;
+  created_at: string;
+}
+
+export interface ContextExportResponse {
+  simulated_now: string;
+  active_count: number;
+  system_prompt: string;
+}
+
+export function getApiKeyMeta(): Promise<ApiKeyMeta> {
+  return apiRequest<ApiKeyMeta>('/auth/api-key');
+}
+
+export function createOrRotateApiKey(): Promise<ApiKeyCreated> {
+  return apiRequest<ApiKeyCreated>('/auth/api-key', { method: 'POST' });
+}
+
+export function exportActiveContext(): Promise<ContextExportResponse> {
+  return apiRequest<ContextExportResponse>('/v1/memory/context');
+}
+
 export function formatDate(value?: string | null, withTime = false): string {
   if (!value) return '—';
   const parsed = new Date(value);

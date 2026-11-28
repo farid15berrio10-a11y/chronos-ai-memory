@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import time
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.auth import (
     create_access_token,
     decode_access_token,
     ensure_user_exists,
-    extract_bearer_token,
+    extract_auth_credential,
     hash_password,
     verify_password,
 )
@@ -26,11 +27,15 @@ from app.llm import (
     OpenAILLMProvider,
 )
 from app.schemas import (
+    ApiKeyCreateResponse,
+    ApiKeyMetaResponse,
     AuthResponse,
     BaselineCompareResult,
     BitemporalCompareResult,
+    ChatCompletionRequest,
     CompareRequest,
     CompareResponse,
+    ContextExportResponse,
     ExtractedFact,
     FactsResponse,
     HealthResponse,
@@ -41,8 +46,12 @@ from app.schemas import (
     MessageAnalysis,
     QueryRequest,
     QueryResponse,
+    RecallRequest,
+    RecallResponse,
     ReconcileEvent,
     RegisterRequest,
+    RememberRequest,
+    RememberResponse,
     ResetResponse,
     SeedResponse,
     TemporalClassification,
@@ -198,7 +207,7 @@ def create_app(
         ),
         allow_credentials=True,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "X-API-Key"],
     )
 
     @app.middleware("http")
@@ -213,10 +222,13 @@ def create_app(
         return services
 
     def get_authenticated_user(
-        token: str = Depends(extract_bearer_token),
+        credential: tuple[str, str] = Depends(extract_auth_credential),
         svc: AppServices = Depends(get_services),
     ) -> UserPublic:
-        user_id = decode_access_token(token, svc.settings)
+        kind, value = credential
+        if kind == "api_key":
+            return ensure_user_exists(svc.store.get_user_by_api_key(value))
+        user_id = decode_access_token(value, svc.settings)
         return ensure_user_exists(svc.store.get_user_by_id(user_id))
 
     @app.get("/health", response_model=HealthResponse)
@@ -557,6 +569,334 @@ def create_app(
             simulated_now=simulated_now,
             days_elapsed=days_elapsed,
         )
+
+    # ---------- External AI Chat Connectors (API Keys, REST Hub, OpenAI Proxy, MCP) ----------
+
+    @app.get("/auth/api-key", response_model=ApiKeyMetaResponse)
+    def get_api_key_info(
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> ApiKeyMetaResponse:
+        meta = svc.store.get_api_key_meta(current_user.id)
+        if meta is None:
+            return ApiKeyMetaResponse(has_key=False)
+        preview, created_at = meta
+        return ApiKeyMetaResponse(
+            has_key=True, key_preview=preview, created_at=created_at
+        )
+
+    @app.post("/auth/api-key", response_model=ApiKeyCreateResponse)
+    def rotate_api_key(
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> ApiKeyCreateResponse:
+        raw_key, preview, created_at = svc.store.create_or_rotate_api_key(
+            current_user.id
+        )
+        return ApiKeyCreateResponse(
+            api_key=raw_key, key_preview=preview, created_at=created_at
+        )
+
+    def _recall_for_user(
+        svc: AppServices,
+        user_id: str,
+        question: str,
+        simulated_date_override=None,
+    ) -> RecallResponse:
+        llm, _, bitemporal = _require_llm(svc)
+        _, clock_now, _ = svc.store.get_user_clock(user_id)
+        sim_date = (
+            to_utc(simulated_date_override)
+            if simulated_date_override is not None
+            else clock_now
+        )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_intent = pool.submit(llm.classify_query_intent, question)
+            f_emb = pool.submit(llm.embed, question)
+            q_intent = f_intent.result()
+            q_emb = f_emb.result()
+
+        query_analysis = MessageAnalysis(
+            has_facts=False,
+            facts=[],
+            is_question=True,
+            temporal_intent=q_intent.intent,
+            days_ago_start=q_intent.days_ago_start,
+            days_ago_end=q_intent.days_ago_end,
+            temporal_reason=q_intent.reason,
+        )
+        hits = bitemporal.retrieve_ranked_facts(
+            user_id=user_id,
+            analysis=query_analysis,
+            query_embedding=q_emb,
+            simulated_date=sim_date,
+        )
+        lines = bitemporal.format_context_lines(hits)
+        context_block = (
+            f"[MEMORIA BI-TEMPORAL CHRONOSMEM | Fecha: {sim_date.date()}]\n"
+            + ("\n".join(f"- {line}" for line in lines) if lines else "- Sin hechos relevantes registrados.")
+        )
+        return RecallResponse(
+            simulated_now=sim_date,
+            temporal_intent=q_intent.intent,
+            temporal_reason=q_intent.reason,
+            context_block=context_block,
+            facts=hits,
+        )
+
+    def _remember_for_user(
+        svc: AppServices,
+        user_id: str,
+        message: str,
+        simulated_date_override=None,
+    ) -> RememberResponse:
+        llm, baseline, bitemporal = _require_llm(svc)
+        _, clock_now, _ = svc.store.get_user_clock(user_id)
+        sim_date = (
+            to_utc(simulated_date_override)
+            if simulated_date_override is not None
+            else clock_now
+        )
+        analysis = llm.analyze_message(message)
+        if not analysis.has_facts or not analysis.facts:
+            return RememberResponse(
+                simulated_now=sim_date,
+                extracted_facts=[],
+                actions=[],
+            )
+        embeddings = llm.embed_batch([f.fact_text for f in analysis.facts])
+        facts_with_embeddings = list(zip(analysis.facts, embeddings))
+        baseline.ingest_facts(
+            user_id=user_id,
+            fact_texts_with_embeddings=[
+                (f.fact_text, emb) for f, emb in facts_with_embeddings
+            ],
+            simulated_date=sim_date,
+        )
+        actions = bitemporal.write_facts(
+            user_id=user_id,
+            extracted_with_embeddings=facts_with_embeddings,
+            simulated_date=sim_date,
+        )
+        return RememberResponse(
+            simulated_now=sim_date,
+            extracted_facts=analysis.facts,
+            actions=actions,
+        )
+
+    @app.get("/v1/memory/context", response_model=ContextExportResponse)
+    def export_active_context(
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> ContextExportResponse:
+        _, simulated_now, _ = svc.store.get_user_clock(current_user.id)
+        active_facts = svc.store.list_facts(user_id=current_user.id, status="ACTIVE")
+        active_facts.sort(key=lambda f: f.importance, reverse=True)
+        lines = [
+            f"- {f.fact_text} (vigente desde {f.valid_from.date()})"
+            for f in active_facts
+        ]
+        prompt = (
+            f"Contexto personal vigente del usuario ({current_user.username}) al {simulated_now.date()} "
+            "(memoria reconciliada sin contradicciones):\n"
+            + ("\n".join(lines) if lines else "- Sin hechos activos registrados aún.")
+        )
+        return ContextExportResponse(
+            simulated_now=simulated_now,
+            active_count=len(active_facts),
+            system_prompt=prompt,
+            facts=active_facts,
+        )
+
+    @app.post("/v1/memory/remember", response_model=RememberResponse)
+    def remember_external(
+        payload: RememberRequest,
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> RememberResponse:
+        return _remember_for_user(
+            svc, current_user.id, payload.message, payload.simulated_date
+        )
+
+    @app.post("/v1/memory/recall", response_model=RecallResponse)
+    def recall_external(
+        payload: RecallRequest,
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> RecallResponse:
+        return _recall_for_user(
+            svc, current_user.id, payload.question, payload.simulated_date
+        )
+
+    @app.post("/v1/chat/completions")
+    def openai_compatible_chat(
+        payload: ChatCompletionRequest,
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> dict:
+        """OpenAI-compatible endpoint: auto-remembers facts and injects bi-temporal memory."""
+        llm, _, _ = _require_llm(svc)
+        user_messages = [m.content for m in payload.messages if m.role == "user"]
+        last_user_msg = user_messages[-1] if user_messages else payload.messages[-1].content
+
+        remembered = _remember_for_user(svc, current_user.id, last_user_msg)
+        recalled = _recall_for_user(svc, current_user.id, last_user_msg)
+
+        lines = [
+            f"{f.fact_text} [{f.status}, desde {f.valid_from.date()}"
+            + (f" hasta {f.valid_until.date()}]" if f.valid_until else " (vigente)]")
+            for f in recalled.facts
+        ]
+        answer = llm.generate_answer(
+            question=last_user_msg,
+            context_facts=lines,
+            mode_label="ChronosMem Connected AI",
+            simulated_date_iso=recalled.simulated_now.date().isoformat(),
+        )
+
+        return {
+            "id": f"chatcmpl-chronos-{int(time.time())}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": payload.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": answer},
+                    "finish_reason": "stop",
+                }
+            ],
+            "chronos_memory": {
+                "simulated_now": recalled.simulated_now.isoformat(),
+                "temporal_intent": recalled.temporal_intent,
+                "actions": [a.model_dump(mode="json") for a in remembered.actions],
+                "facts_used": [f.model_dump(mode="json") for f in recalled.facts],
+            },
+        }
+
+    @app.post("/mcp")
+    async def mcp_endpoint(
+        request: Request,
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ):
+        """Streamable HTTP MCP JSON-RPC 2.0 server exposing ChronosMem tools to AI chats."""
+        body = await request.json()
+        req_id = body.get("id")
+        method = body.get("method", "")
+        params = body.get("params") or {}
+
+        if method.startswith("notifications/") or req_id is None:
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "chronos-mem", "version": "1.0.0"},
+                },
+            }
+
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "remember_fact",
+                            "description": (
+                                "Extrae y reconcilia hechos esenciales del usuario en la memoria bi-temporal "
+                                "(invalida contradicciones previas y conserva historial)."
+                            ),
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "message": {
+                                        "type": "string",
+                                        "description": "Texto o mensaje del usuario con hechos a recordar.",
+                                    }
+                                },
+                                "required": ["message"],
+                            },
+                        },
+                        {
+                            "name": "recall_memory",
+                            "description": (
+                                "Consulta la memoria bi-temporal del usuario (distinguiendo presente ACTIVE "
+                                "vs pasado SUPERSEDED con decaimiento temporal)."
+                            ),
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "question": {
+                                        "type": "string",
+                                        "description": "Pregunta o tema a consultar en la memoria.",
+                                    }
+                                },
+                                "required": ["question"],
+                            },
+                        },
+                        {
+                            "name": "list_active_facts",
+                            "description": "Lista todos los hechos vigentes (ACTIVE) del usuario.",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        },
+                    ]
+                },
+            }
+
+        if method == "tools/call":
+            tool_name = params.get("name")
+            args = params.get("arguments") or {}
+
+            if tool_name == "remember_fact":
+                res = _remember_for_user(svc, current_user.id, str(args.get("message", "")))
+                summary = "\n".join(
+                    f"- {a.action}: {a.new_fact} ({a.reason})" for a in res.actions
+                ) or "No se detectaron hechos nuevos para almacenar."
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": summary}]},
+                }
+
+            if tool_name == "recall_memory":
+                res = _recall_for_user(svc, current_user.id, str(args.get("question", "")))
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": res.context_block}]},
+                }
+
+            if tool_name == "list_active_facts":
+                _, sim_now, _ = svc.store.get_user_clock(current_user.id)
+                active = svc.store.list_facts(user_id=current_user.id, status="ACTIVE")
+                text = (
+                    f"Hechos activos al {sim_now.date()}:\n"
+                    + ("\n".join(f"- {f.fact_text}" for f in active) if active else "- Ninguno.")
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": text}]},
+                }
+
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
+            }
+
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
 
     return app
 

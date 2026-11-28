@@ -137,16 +137,14 @@ class BitemporalMemoryService:
 
         return events
 
-    def query(
+    def retrieve_ranked_facts(
         self,
         user_id: str,
         analysis: MessageAnalysis,
-        question: str,
         query_embedding: list[float],
         simulated_date: datetime,
-        actions: list[ReconcileEvent] | None = None,
-    ) -> BitemporalCompareResult:
-        """Read Path: filtered retrieval (PRESENT=ACTIVE, PAST=incl. SUPERSEDED) + decay re-ranking."""
+    ) -> list[RetrievedFactScore]:
+        """Read Path retrieval: filtered by temporal intent and re-ranked with decay."""
         if analysis.temporal_intent == "PRESENT":
             candidates = self.store.search_facts(
                 user_id=user_id,
@@ -154,7 +152,7 @@ class BitemporalMemoryService:
                 status_filter="ACTIVE",
                 top_k=max(self.top_k_retrieval * 2, 10),
             )
-            reference_time = simulated_date
+            reference_time: datetime | None = simulated_date
         else:
             if analysis.days_ago_start is not None or analysis.days_ago_end is not None:
                 start_days = analysis.days_ago_start or analysis.days_ago_end or 0
@@ -215,16 +213,38 @@ class BitemporalMemoryService:
             )
 
         scored.sort(key=lambda item: item.final_score, reverse=True)
-        top_hits = scored[: self.top_k_retrieval]
+        return scored[: self.top_k_retrieval]
 
-        context_facts = []
-        for hit in top_hits:
+    @staticmethod
+    def format_context_lines(hits: list[RetrievedFactScore]) -> list[str]:
+        """Format retrieved bi-temporal hits with explicit validity windows."""
+        lines: list[str] = []
+        for hit in hits:
             window = (
                 f"desde {hit.valid_from.date()} hasta {hit.valid_until.date()}"
                 if hit.valid_until
                 else f"desde {hit.valid_from.date()} (vigente)"
             )
-            context_facts.append(f"{hit.fact_text} [{hit.status}, {window}]")
+            lines.append(f"{hit.fact_text} [{hit.status}, {window}]")
+        return lines
+
+    def query(
+        self,
+        user_id: str,
+        analysis: MessageAnalysis,
+        question: str,
+        query_embedding: list[float],
+        simulated_date: datetime,
+        actions: list[ReconcileEvent] | None = None,
+    ) -> BitemporalCompareResult:
+        """Read Path + answer generation for comparison UI."""
+        top_hits = self.retrieve_ranked_facts(
+            user_id=user_id,
+            analysis=analysis,
+            query_embedding=query_embedding,
+            simulated_date=simulated_date,
+        )
+        context_facts = self.format_context_lines(top_hits)
 
         answer = self.llm.generate_answer(
             question=question,

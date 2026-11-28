@@ -297,3 +297,84 @@ def test_exact_duplicate_skips_reconciler_llm_call() -> None:
     events = service.write_facts(user.id, [(fact, emb)], t0)
     assert events[0].action == "NOOP"
     assert llm.reconcile_calls == 0
+
+
+def test_external_ai_connectors_api_key_openai_proxy_and_mcp() -> None:
+    client = _make_test_client()
+    jwt_a = _register_and_headers(client, "hub_user_a", "hub_a@example.com")
+    jwt_b = _register_and_headers(client, "hub_user_b", "hub_b@example.com")
+
+    # Generate personal API key
+    meta0 = client.get("/auth/api-key", headers=jwt_a).json()
+    assert meta0["has_key"] is False
+
+    key_res = client.post("/auth/api-key", headers=jwt_a)
+    assert key_res.status_code == 200
+    raw_key = key_res.json()["api_key"]
+    assert raw_key.startswith("cm_live_")
+    api_headers = {"Authorization": f"Bearer {raw_key}"}
+
+    # 1. REST Memory Hub (/v1/memory/remember, /recall, /context)
+    rem1 = client.post(
+        "/v1/memory/remember",
+        headers=api_headers,
+        json={"message": "Vivo en Madrid y mi presupuesto es de $5,000."},
+    )
+    assert rem1.status_code == 200
+    assert len(rem1.json()["actions"]) == 2
+
+    # OpenAI-compatible proxy updates memory and responds using reconciled context
+    chat_res = client.post(
+        "/v1/chat/completions",
+        headers=api_headers,
+        json={
+            "model": "chronos-mem",
+            "messages": [
+                {"role": "user", "content": "Cancelé Bogotá, me quedé en Cartagena."}
+            ],
+        },
+    )
+    assert chat_res.status_code == 200
+    body = chat_res.json()
+    assert body["object"] == "chat.completion"
+    assert "Cartagena" in body["choices"][0]["message"]["content"]
+
+    # Export active context
+    ctx = client.get("/v1/memory/context", headers=api_headers).json()
+    assert "Cartagena" in ctx["system_prompt"]
+
+    # User isolation: User B's JWT sees 0 facts from User A's API key
+    assert client.get("/memory/facts", headers=jwt_b).json()["active_count"] == 0
+
+    # 2. MCP JSON-RPC 2.0 endpoint (/mcp)
+    init_res = client.post(
+        "/mcp",
+        headers={"X-API-Key": raw_key},
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+    )
+    assert init_res.status_code == 200
+    assert init_res.json()["result"]["serverInfo"]["name"] == "chronos-mem"
+
+    tools_res = client.post(
+        "/mcp",
+        headers={"X-API-Key": raw_key},
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    )
+    tool_names = [t["name"] for t in tools_res.json()["result"]["tools"]]
+    assert {"remember_fact", "recall_memory", "list_active_facts"} <= set(tool_names)
+
+    recall_mcp = client.post(
+        "/mcp",
+        headers={"X-API-Key": raw_key},
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "recall_memory",
+                "arguments": {"question": "¿Dónde vivo ahora?"},
+            },
+        },
+    )
+    assert recall_mcp.status_code == 200
+    assert "Cartagena" in recall_mcp.json()["result"]["content"][0]["text"]

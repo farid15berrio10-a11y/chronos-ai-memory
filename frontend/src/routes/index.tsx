@@ -15,6 +15,7 @@ import {
   Loader2,
   LogOut,
   MessageSquare,
+  Plug,
   RotateCcw,
   Save,
   Sparkles,
@@ -24,6 +25,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { AuthView } from '@/components/AuthView';
+import { ConnectorsModal } from '@/components/ConnectorsModal';
 import { Button } from '@/components/ui/button';
 import {
   API_URL,
@@ -224,6 +226,7 @@ export function Index() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [connectorsOpen, setConnectorsOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
@@ -387,6 +390,12 @@ export function Index() {
                     : 'Conectado'}
               </span>
             </span>
+            <Button
+              variant="outline"
+              onClick={() => setConnectorsOpen(true)}
+            >
+              <Plug size={14} className="text-primary" /> Conectar a IAs
+            </Button>
             <span className="user-pill">
               <User size={13} /> {user.username}
             </span>
@@ -396,6 +405,10 @@ export function Index() {
           </div>
         </div>
       </header>
+      <ConnectorsModal
+        open={connectorsOpen}
+        onClose={() => setConnectorsOpen(false)}
+      />
 
       <main className="workspace">
         <div className="page-intro">
