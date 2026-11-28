@@ -1,115 +1,201 @@
+from datetime import datetime, timedelta, timezone
+
 from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.database import MemoryStore
-from app.llm import MockLLMProvider
+from app.llm import FallbackLLMProvider, MockLLMProvider
 from app.main import create_app
 
 
 def _make_test_client() -> TestClient:
     store = MemoryStore(db_path=":memory:")
-    settings = Settings(lambda_decay=0.03, use_mock_llm=True)
+    settings = Settings(
+        lambda_decay=0.03,
+        use_mock_llm=True,
+        jwt_secret="test-secret-for-pytest-only-32-chars",
+    )
     app = create_app(settings=settings, store=store, llm_override=MockLLMProvider())
     return TestClient(app)
 
 
-def test_bitemporal_reconciliation_and_time_travel() -> None:
+def _register_and_headers(client: TestClient, username: str, email: str) -> dict[str, str]:
+    res = client.post(
+        "/auth/register",
+        json={"username": username, "email": email, "password": "password123"},
+    )
+    assert res.status_code == 201
+    token = res.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_auth_flow_and_user_isolation() -> None:
     client = _make_test_client()
 
-    health = client.get("/health")
-    assert health.status_code == 200
-    assert health.json()["days_elapsed"] == 0
+    # Protected routes reject unauthenticated requests
+    assert client.get("/auth/me").status_code == 401
+    assert client.get("/memory/facts").status_code == 401
 
-    # Day 0: initial facts
-    res1 = client.post(
-        "/ingest",
+    # Register returns auto-login token
+    headers_a = _register_and_headers(client, "alice", "alice@example.com")
+    me_a = client.get("/auth/me", headers=headers_a)
+    assert me_a.status_code == 200
+    assert me_a.json()["username"] == "alice"
+
+    # Duplicate email or username returns 409
+    dup = client.post(
+        "/auth/register",
+        json={"username": "alice", "email": "alice2@example.com", "password": "password123"},
+    )
+    assert dup.status_code == 409
+
+    # Wrong password returns 401
+    bad_login = client.post(
+        "/auth/login",
+        json={"identifier": "alice@example.com", "password": "wrongpassword"},
+    )
+    assert bad_login.status_code == 401
+
+    # Valid login works
+    good_login = client.post(
+        "/auth/login",
+        json={"identifier": "alice", "password": "password123"},
+    )
+    assert good_login.status_code == 200
+    assert good_login.json()["user"]["email"] == "alice@example.com"
+
+    # User isolation: User A stores a fact; User B sees 0 facts
+    day1 = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc).isoformat()
+    client.post(
+        "/chat/compare",
+        headers=headers_a,
+        json={"message": "Me mudo a Bogotá.", "simulated_date": day1},
+    )
+    headers_b = _register_and_headers(client, "bob", "bob@example.com")
+    assert client.get("/memory/facts", headers=headers_a).json()["active_count"] == 1
+    assert client.get("/memory/facts", headers=headers_b).json()["active_count"] == 0
+
+
+def test_hackathon_quick_script_bogota_cartagena_presupuesto() -> None:
+    client = _make_test_client()
+    headers = _register_and_headers(client, "demo_user", "demo@example.com")
+
+    day1 = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+    day45 = day1 + timedelta(days=44)
+
+    # 1. Día 1
+    r1 = client.post(
+        "/chat/compare",
+        headers=headers,
         json={
-            "message": "Vivo en Madrid y trabajo en Empresa A y mi proyecto prioritario es Alpha."
+            "message": "Me mudo a Bogotá y mi presupuesto es de $5,000.",
+            "simulated_date": day1.isoformat(),
         },
     )
-    assert res1.status_code == 200
-    assert len(res1.json()["bitemporal_actions"]) == 3
+    assert r1.status_code == 200
+    assert r1.json()["has_facts"] is True
+    assert len(r1.json()["bitemporal"]["actions"]) == 2
 
-    # Advance 5 days and update city + job
-    adv1 = client.post("/time/advance", json={"days": 5})
-    assert adv1.status_code == 200
-    assert adv1.json()["days_elapsed"] == 5
-
-    res2 = client.post(
-        "/ingest",
-        json={"message": "Me mudé a Barcelona y trabajo en Empresa B."},
+    # 2. Día 45
+    r2 = client.post(
+        "/chat/compare",
+        headers=headers,
+        json={
+            "message": "Cancelé Bogotá, me quedé en Cartagena y recortaron el presupuesto a $2,000.",
+            "simulated_date": day45.isoformat(),
+        },
     )
-    assert res2.status_code == 200
-    actions = [ev["action"] for ev in res2.json()["bitemporal_actions"]]
+    assert r2.status_code == 200
+    actions = [a["action"] for a in r2.json()["bitemporal"]["actions"]]
     assert actions == ["INVALIDATE", "INVALIDATE"]
 
-    # Check facts table has 3 ACTIVE (Barcelona, Empresa B, Alpha) and 2 SUPERSEDED (Madrid, Empresa A)
-    facts_res = client.get("/facts").json()
-    assert facts_res["active_count"] == 3
+    facts_res = client.get("/memory/facts", headers=headers).json()
+    assert facts_res["active_count"] == 2
     assert facts_res["superseded_count"] == 2
+    assert facts_res["baseline_count"] == 4
 
-    # Advance +45 days (total 50 days)
-    adv2 = client.post("/time/advance", json={"days": 45})
-    assert adv2.status_code == 200
-    assert adv2.json()["days_elapsed"] == 50
+    # 3. Q1 (Presente)
+    q1 = client.post(
+        "/chat/compare",
+        headers=headers,
+        json={
+            "message": "¿Presupuesto actual y dónde estoy?",
+            "simulated_date": day45.isoformat(),
+        },
+    )
+    assert q1.status_code == 200
+    data_q1 = q1.json()
+    assert data_q1["bitemporal"]["temporal_intent"] == "PRESENT"
+    bitemp_texts = [f["fact_text"] for f in data_q1["bitemporal"]["retrieved"]]
+    base_texts = [f["fact_text"] for f in data_q1["baseline"]["retrieved"]]
+    assert any("Cartagena" in t for t in bitemp_texts)
+    assert any("2,000" in t for t in bitemp_texts)
+    assert not any(t == "Me mudo a Bogotá" for t in bitemp_texts)
+    assert not any("5,000" in t for t in bitemp_texts)
+    assert any(t == "Me mudo a Bogotá" or "5,000" in t for t in base_texts)
 
-    # Present query returns only ACTIVE Barcelona, while Baseline still contains Madrid
-    q_present = client.post("/query", json={"question": "¿Dónde vivo ahora?"}).json()
-    assert q_present["temporal_classification"]["intent"] == "PRESENT"
-    bitemp_texts = [item["fact_text"] for item in q_present["bitemporal"]["retrieved"]]
-    base_texts = [item["fact_text"] for item in q_present["baseline"]["retrieved"]]
-    assert any("Barcelona" in t for t in bitemp_texts)
-    assert not any("Madrid" in t for t in bitemp_texts)
-    assert any("Madrid" in t for t in base_texts)
+    # 4. Q2 (Pasado)
+    q2 = client.post(
+        "/chat/compare",
+        headers=headers,
+        json={
+            "message": "¿Cuánto presupuesto tenía al principio?",
+            "simulated_date": day45.isoformat(),
+        },
+    )
+    assert q2.status_code == 200
+    data_q2 = q2.json()
+    assert data_q2["bitemporal"]["temporal_intent"] == "PAST"
+    past_texts = [f["fact_text"] for f in data_q2["bitemporal"]["retrieved"]]
+    assert any("5,000" in t for t in past_texts)
 
-    # Past query recovers Madrid from SUPERSEDED history
-    q_past = client.post("/query", json={"question": "¿Dónde vivía hace 48 días?"}).json()
-    assert q_past["temporal_classification"]["intent"] == "PAST"
-    past_texts = [item["fact_text"] for item in q_past["bitemporal"]["retrieved"]]
-    assert any("Madrid" in t for t in past_texts)
-
-
-def test_decay_penalizes_old_project_after_45_days() -> None:
-    client = _make_test_client()
-
-    client.post("/ingest", json={"message": "Mi proyecto prioritario es Alpha."})
-    client.post("/time/advance", json={"days": 45})
-    client.post("/ingest", json={"message": "Mi proyecto prioritario es Beta."})
-
-    q = client.post("/query", json={"question": "¿Cuál es mi proyecto prioritario?"}).json()
-    top = q["bitemporal"]["retrieved"][0]
-    assert "Beta" in top["fact_text"]
-    assert top["temporal_decay"] == 1.0
+    # Reset user memory cleanly
+    reset_res = client.post("/memory/reset", headers=headers)
+    assert reset_res.status_code == 200
+    assert client.get("/memory/facts", headers=headers).json()["active_count"] == 0
 
 
-def test_exponential_decay_outranks_stale_active_fact_without_invalidation() -> None:
+def test_exponential_decay_outranks_stale_active_fact() -> None:
+    from app.bitemporal import BitemporalMemoryService
+    from app.schemas import MessageAnalysis
+
     store = MemoryStore(db_path=":memory:")
     llm = MockLLMProvider()
-    from app.bitemporal import BitemporalMemoryService
-
     service = BitemporalMemoryService(store=store, llm=llm, lambda_decay=0.03)
-    t0 = store.get_simulated_now()
-    emb_alpha = llm.embed("Estoy revisando el proyecto Alpha")
+    user = store.create_user("decay_u", "decay@example.com", "hash")
+
+    t0 = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
+    t45 = t0 + timedelta(days=45)
+
     store.insert_fact(
+        user_id=user.id,
         fact_text="Estoy revisando el proyecto Alpha",
-        embedding=emb_alpha,
+        embedding=llm.embed("Estoy revisando el proyecto Alpha"),
         valid_from=t0,
         importance=0.7,
         created_at=t0,
     )
-
-    _, t45, _ = store.advance_simulated_time(45)
-    emb_beta = llm.embed("Estoy revisando el proyecto Beta")
     store.insert_fact(
+        user_id=user.id,
         fact_text="Estoy revisando el proyecto Beta",
-        embedding=emb_beta,
+        embedding=llm.embed("Estoy revisando el proyecto Beta"),
         valid_from=t45,
         importance=0.7,
         created_at=t45,
     )
 
-    q_emb = llm.embed("¿Qué proyecto estoy revisando?")
-    _, res = service.query("¿Qué proyecto estoy revisando?", q_emb, t45)
+    analysis = MessageAnalysis(
+        has_facts=False,
+        is_question=True,
+        temporal_intent="PRESENT",
+    )
+    res = service.query(
+        user_id=user.id,
+        analysis=analysis,
+        question="¿Qué proyecto estoy revisando?",
+        query_embedding=llm.embed("¿Qué proyecto estoy revisando?"),
+        simulated_date=t45,
+    )
     assert len(res.retrieved) == 2
     assert "Beta" in res.retrieved[0].fact_text
     assert res.retrieved[0].temporal_decay == 1.0
@@ -117,36 +203,17 @@ def test_exponential_decay_outranks_stale_active_fact_without_invalidation() -> 
     assert res.retrieved[0].final_score > res.retrieved[1].final_score
 
 
-def test_seed_and_reset_endpoints() -> None:
-    client = _make_test_client()
-
-    seed = client.post("/demo/seed")
-    assert seed.status_code == 200
-    assert seed.json()["days_elapsed"] == 5
-    assert seed.json()["facts_count"] == 5
-
-    reset = client.post("/demo/reset")
-    assert reset.status_code == 200
-    assert reset.json()["days_elapsed"] == 0
-
-    facts = client.get("/facts").json()
-    assert facts["active_count"] == 0
-    assert facts["superseded_count"] == 0
-
-
 def test_fallback_provider_uses_secondary_on_generation_failure() -> None:
-    from app.llm import FallbackLLMProvider
-
     class FailingPrimary(MockLLMProvider):
         provider_name = "primary"
 
-        def extract_facts(self, message: str):
+        def analyze_message(self, message: str):
             raise RuntimeError("503 overloaded")
 
     secondary = MockLLMProvider()
     secondary.provider_name = "secondary"
     combo = FallbackLLMProvider(primary=FailingPrimary(), fallback=secondary)
     assert combo.provider_name == "primary+secondary"
-    facts = combo.extract_facts("Vivo en Madrid.")
-    assert len(facts) == 1
-    assert "Madrid" in facts[0].fact_text
+    analysis = combo.analyze_message("Me mudo a Bogotá.")
+    assert analysis.has_facts is True
+    assert any("Bogotá" in f.fact_text for f in analysis.facts)

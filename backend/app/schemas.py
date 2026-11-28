@@ -7,6 +7,42 @@ ReconcileActionType = Literal["ADD", "INVALIDATE", "NOOP"]
 TemporalIntentType = Literal["PRESENT", "PAST"]
 
 
+# ---------- Auth Schemas ----------
+
+class RegisterRequest(BaseModel):
+    """User registration payload (auto-logins on success)."""
+
+    username: str = Field(..., min_length=3, max_length=32, pattern=r"^[a-zA-Z0-9_.-]+$")
+    email: str = Field(..., min_length=5, max_length=120)
+    password: str = Field(..., min_length=6, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    """Login with either email or username + password."""
+
+    identifier: str = Field(..., min_length=3, max_length=120)
+    password: str = Field(..., min_length=6, max_length=128)
+
+
+class UserPublic(BaseModel):
+    """Public user profile (never exposes password_hash)."""
+
+    id: str
+    username: str
+    email: str
+    created_at: datetime
+
+
+class AuthResponse(BaseModel):
+    """JWT access token + authenticated user profile."""
+
+    access_token: str
+    token_type: str = "bearer"
+    user: UserPublic
+
+
+# ---------- LLM Structured Output Schemas ----------
+
 class ExtractedFact(BaseModel):
     """Atomic fact extracted from a user message."""
 
@@ -20,14 +56,40 @@ class ExtractedFact(BaseModel):
     event_offset_days: int = Field(
         default=0,
         ge=0,
-        description="Days in the past relative to now if the message explicitly references a past event.",
+        description="Days in the past relative to simulated_date if message mentions a past offset.",
     )
 
 
-class ExtractionResult(BaseModel):
-    """Structured output returned by the atomic fact extractor."""
+class MessageAnalysis(BaseModel):
+    """Single-call LLM analysis: extracts facts and/or classifies query temporal intent."""
 
+    has_facts: bool = Field(
+        ...,
+        description="True if the message states new or updated facts/events to memorize.",
+    )
     facts: list[ExtractedFact] = Field(default_factory=list)
+    is_question: bool = Field(
+        ...,
+        description="True if the user is asking a question to be answered from memory.",
+    )
+    temporal_intent: TemporalIntentType = Field(
+        default="PRESENT",
+        description="PRESENT for current state queries; PAST for historical queries.",
+    )
+    days_ago_start: int | None = Field(
+        default=None,
+        ge=0,
+        description="Oldest days-ago bound if PAST query mentions a timeframe.",
+    )
+    days_ago_end: int | None = Field(
+        default=None,
+        ge=0,
+        description="Closest days-ago bound if PAST query mentions a timeframe.",
+    )
+    temporal_reason: str = Field(
+        default="Consulta sobre el estado actual.",
+        description="Short reason for PRESENT vs PAST classification.",
+    )
 
 
 class ReconcileDecision(BaseModel):
@@ -41,27 +103,13 @@ class ReconcileDecision(BaseModel):
     reason: str = Field(..., description="Short explanation of the decision.")
 
 
-class TemporalClassification(BaseModel):
-    """Structured output classifying whether a query asks about present or past."""
-
-    intent: TemporalIntentType
-    days_ago_start: int | None = Field(
-        default=None,
-        ge=0,
-        description="Lower bound (furthest days ago) if PAST query mentions a timeframe.",
-    )
-    days_ago_end: int | None = Field(
-        default=None,
-        ge=0,
-        description="Upper bound (closest days ago) if PAST query mentions a timeframe.",
-    )
-    reason: str = Field(..., description="Why the query was classified as PRESENT or PAST.")
-
+# ---------- Memory & API Schemas ----------
 
 class FactRecord(BaseModel):
-    """Bi-temporal fact persisted in the facts table."""
+    """Bi-temporal fact persisted per user_id."""
 
     id: str
+    user_id: str
     fact_text: str
     status: FactStatus
     valid_from: datetime
@@ -71,15 +119,16 @@ class FactRecord(BaseModel):
 
 
 class BaselineFactRecord(BaseModel):
-    """Standard append-only RAG fact."""
+    """Standard append-only RAG fact per user_id."""
 
     id: str
+    user_id: str
     fact_text: str
     created_at: datetime
 
 
 class ReconcileEvent(BaseModel):
-    """Audit event emitted during the Write Path for UI visualization."""
+    """Audit event emitted during the Write Path."""
 
     action: ReconcileActionType
     new_fact: str
@@ -87,21 +136,6 @@ class ReconcileEvent(BaseModel):
     superseded_fact_id: str | None = None
     superseded_fact_text: str | None = None
     reason: str
-
-
-class IngestRequest(BaseModel):
-    """Payload to ingest a user message into both memory engines."""
-
-    message: str = Field(..., min_length=1)
-
-
-class IngestResponse(BaseModel):
-    """Comparison output after ingesting into Baseline and Bi-temporal engines."""
-
-    simulated_now: datetime
-    extracted_facts: list[ExtractedFact]
-    baseline_added: list[BaselineFactRecord]
-    bitemporal_actions: list[ReconcileEvent]
 
 
 class RetrievedFactScore(BaseModel):
@@ -127,68 +161,55 @@ class BaselineRetrievedFact(BaseModel):
     created_at: datetime
 
 
-class BaselineEngineResult(BaseModel):
+class BaselineCompareResult(BaseModel):
     """Left panel response: standard vector RAG."""
 
     answer: str
-    retrieved: list[BaselineRetrievedFact]
+    added_count: int = 0
+    retrieved: list[BaselineRetrievedFact] = Field(default_factory=list)
 
 
-class BitemporalEngineResult(BaseModel):
+class BitemporalCompareResult(BaseModel):
     """Right panel response: bi-temporal memory engine."""
 
     answer: str
-    retrieved: list[RetrievedFactScore]
+    temporal_intent: TemporalIntentType
+    temporal_reason: str
+    actions: list[ReconcileEvent] = Field(default_factory=list)
+    retrieved: list[RetrievedFactScore] = Field(default_factory=list)
 
 
-class QueryRequest(BaseModel):
-    """Payload to query both engines simultaneously."""
+class CompareRequest(BaseModel):
+    """Unified endpoint payload from the single chat input."""
 
-    question: str = Field(..., min_length=1)
-
-
-class QueryResponse(BaseModel):
-    """Side-by-side comparison response for the split-screen demo."""
-
-    simulated_now: datetime
-    days_elapsed: int
-    temporal_classification: TemporalClassification
-    baseline: BaselineEngineResult
-    bitemporal: BitemporalEngineResult
+    message: str = Field(..., min_length=1, max_length=2000)
+    simulated_date: datetime
 
 
-class TimeAdvanceRequest(BaseModel):
-    """Advance the simulated clock forward in days."""
+class CompareResponse(BaseModel):
+    """Parallel comparison returned by POST /chat/compare."""
 
-    days: int = Field(default=45, ge=1, le=3650)
-
-
-class TimeStateResponse(BaseModel):
-    """Current simulated clock state."""
-
-    base_time: datetime
-    simulated_now: datetime
-    days_elapsed: int
+    simulated_date: datetime
+    has_facts: bool
+    is_question: bool
+    baseline: BaselineCompareResult
+    bitemporal: BitemporalCompareResult
 
 
-class FactsResponse(BaseModel):
-    """Full snapshot of facts for the live inspector."""
+class MemoryFactsResponse(BaseModel):
+    """User-scoped snapshot of ACTIVE and SUPERSEDED facts."""
 
-    simulated_now: datetime
-    days_elapsed: int
     active_count: int
     superseded_count: int
     facts: list[FactRecord]
-    baseline_facts: list[BaselineFactRecord]
+    baseline_count: int
 
 
-class SeedResponse(BaseModel):
-    """Response after loading the pre-built judge demo scenario."""
+class ResetResponse(BaseModel):
+    """Response after resetting current user's demo memory."""
 
-    simulated_now: datetime
-    days_elapsed: int
-    seeded_messages: list[str]
-    facts_count: int
+    status: str
+    deleted_facts: int
 
 
 class HealthResponse(BaseModel):
@@ -197,5 +218,3 @@ class HealthResponse(BaseModel):
     status: str
     mock_mode: bool
     provider: str = "unconfigured"
-    simulated_now: datetime
-    days_elapsed: int

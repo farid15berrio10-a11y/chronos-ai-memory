@@ -6,16 +6,16 @@ from datetime import datetime, timedelta
 from app.database import MemoryStore
 from app.llm import LLMProvider
 from app.schemas import (
-    BitemporalEngineResult,
+    BitemporalCompareResult,
     ExtractedFact,
+    MessageAnalysis,
     ReconcileEvent,
     RetrievedFactScore,
-    TemporalClassification,
 )
 
 
 class BitemporalMemoryService:
-    """Bi-temporal memory engine with automatic reconciliation and exponential decay."""
+    """User-scoped bi-temporal memory engine with automatic reconciliation and decay."""
 
     def __init__(
         self,
@@ -38,7 +38,7 @@ class BitemporalMemoryService:
         importance: float,
         reference_time: datetime,
     ) -> tuple[float, float]:
-        """Compute (temporal_decay, final_score) using the hackathon formula."""
+        """Compute (temporal_decay, final_score) = 0.6*Sim + 0.3*exp(-lambda*dt) + 0.1*Imp."""
         delta_t_days = max(0.0, (reference_time - valid_from).total_seconds() / 86400.0)
         temporal_decay = math.exp(-self.lambda_decay * delta_t_days)
         final_score = (0.6 * cosine_sim) + (0.3 * temporal_decay) + (0.1 * importance)
@@ -46,14 +46,16 @@ class BitemporalMemoryService:
 
     def write_facts(
         self,
+        user_id: str,
         extracted_with_embeddings: list[tuple[ExtractedFact, list[float]]],
-        simulated_now: datetime,
+        simulated_date: datetime,
     ) -> list[ReconcileEvent]:
-        """Execute Write Path: conflict search + strict LLM reconciliation."""
+        """Write Path: search top 3-5 ACTIVE facts for user_id + strict LLM reconciliation."""
         events: list[ReconcileEvent] = []
 
         for extracted, embedding in extracted_with_embeddings:
             candidates_with_sim = self.store.search_facts(
+                user_id=user_id,
                 query_embedding=embedding,
                 status_filter="ACTIVE",
                 top_k=self.top_k_conflicts,
@@ -61,7 +63,9 @@ class BitemporalMemoryService:
             candidates = [fact for fact, _ in candidates_with_sim]
             decision = self.llm.reconcile_fact(extracted.fact_text, candidates)
 
-            effective_valid_from = simulated_now - timedelta(days=extracted.event_offset_days)
+            effective_valid_from = simulated_date - timedelta(
+                days=extracted.event_offset_days
+            )
 
             if decision.action == "NOOP":
                 events.append(
@@ -77,16 +81,18 @@ class BitemporalMemoryService:
             superseded_record = None
             if decision.action == "INVALIDATE" and decision.target_fact_id:
                 superseded_record = self.store.supersede_fact(
+                    user_id=user_id,
                     fact_id=decision.target_fact_id,
-                    valid_until=simulated_now,
+                    valid_until=simulated_date,
                 )
 
             inserted = self.store.insert_fact(
+                user_id=user_id,
                 fact_text=extracted.fact_text,
                 embedding=embedding,
                 valid_from=effective_valid_from,
                 importance=extracted.importance,
-                created_at=simulated_now,
+                created_at=simulated_date,
                 status="ACTIVE",
                 valid_until=None,
             )
@@ -96,8 +102,12 @@ class BitemporalMemoryService:
                     action="INVALIDATE" if superseded_record is not None else "ADD",
                     new_fact=inserted.fact_text,
                     new_fact_id=inserted.id,
-                    superseded_fact_id=superseded_record.id if superseded_record else None,
-                    superseded_fact_text=superseded_record.fact_text if superseded_record else None,
+                    superseded_fact_id=(
+                        superseded_record.id if superseded_record else None
+                    ),
+                    superseded_fact_text=(
+                        superseded_record.fact_text if superseded_record else None
+                    ),
                     reason=decision.reason,
                 )
             )
@@ -106,29 +116,36 @@ class BitemporalMemoryService:
 
     def query(
         self,
+        user_id: str,
+        analysis: MessageAnalysis,
         question: str,
         query_embedding: list[float],
-        simulated_now: datetime,
-    ) -> tuple[TemporalClassification, BitemporalEngineResult]:
-        """Execute Read Path: temporal classification + filtered retrieval + decay re-ranking."""
-        classification = self.llm.classify_temporal_intent(question)
-
-        if classification.intent == "PRESENT":
+        simulated_date: datetime,
+        actions: list[ReconcileEvent] | None = None,
+    ) -> BitemporalCompareResult:
+        """Read Path: filtered retrieval (PRESENT=ACTIVE, PAST=incl. SUPERSEDED) + decay re-ranking."""
+        if analysis.temporal_intent == "PRESENT":
             candidates = self.store.search_facts(
+                user_id=user_id,
                 query_embedding=query_embedding,
                 status_filter="ACTIVE",
                 top_k=max(self.top_k_retrieval * 2, 10),
             )
-            reference_time = simulated_now
+            reference_time = simulated_date
         else:
-            if classification.days_ago_start is not None or classification.days_ago_end is not None:
-                start_days = classification.days_ago_start or classification.days_ago_end or 0
-                end_days = classification.days_ago_end if classification.days_ago_end is not None else start_days
+            if analysis.days_ago_start is not None or analysis.days_ago_end is not None:
+                start_days = analysis.days_ago_start or analysis.days_ago_end or 0
+                end_days = (
+                    analysis.days_ago_end
+                    if analysis.days_ago_end is not None
+                    else start_days
+                )
                 if start_days < end_days:
                     start_days, end_days = end_days, start_days
-                target_start = simulated_now - timedelta(days=start_days)
-                target_end = simulated_now - timedelta(days=end_days)
+                target_start = simulated_date - timedelta(days=start_days)
+                target_end = simulated_date - timedelta(days=end_days)
                 candidates = self.store.search_facts(
+                    user_id=user_id,
                     query_embedding=query_embedding,
                     status_filter=None,
                     target_start=target_start,
@@ -138,17 +155,19 @@ class BitemporalMemoryService:
                 reference_time = target_end
             else:
                 candidates = self.store.search_facts(
+                    user_id=user_id,
                     query_embedding=query_embedding,
                     status_filter="SUPERSEDED",
                     top_k=max(self.top_k_retrieval * 2, 10),
                 )
                 if not candidates:
                     candidates = self.store.search_facts(
+                        user_id=user_id,
                         query_embedding=query_embedding,
                         status_filter=None,
                         top_k=max(self.top_k_retrieval * 2, 10),
                     )
-                reference_time = simulated_now
+                reference_time = simulated_date
 
         scored: list[RetrievedFactScore] = []
         for fact, cos_sim in candidates:
@@ -182,6 +201,12 @@ class BitemporalMemoryService:
                 for hit in top_hits
             ],
             mode_label="Memoria Bi-Temporal",
-            simulated_now_iso=simulated_now.isoformat(),
+            simulated_date_iso=simulated_date.date().isoformat(),
         )
-        return classification, BitemporalEngineResult(answer=answer, retrieved=top_hits)
+        return BitemporalCompareResult(
+            answer=answer,
+            temporal_intent=analysis.temporal_intent,
+            temporal_reason=analysis.temporal_reason,
+            actions=actions or [],
+            retrieved=top_hits,
+        )

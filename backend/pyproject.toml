@@ -12,6 +12,8 @@ dependencies = [
     "google-genai>=1.0.0",
     "openai>=1.55.0",
     "python-dotenv>=1.0.1",
+    "bcrypt>=5.0.0",
+    "pyjwt>=2.15.1",
 ]
 
 [dependency-groups]

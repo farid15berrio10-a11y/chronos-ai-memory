@@ -1,41 +1,56 @@
 # ChronosMem — Memoria Bi-Temporal con Reconciliación Automática
 
-MVP desarrollado para hackathon que resuelve **Stale Memory** (contradicciones por solo hacer `INSERT`) y **Ceguera Temporal** (búsquedas vectoriales que ignoran el paso del tiempo) mediante versionado bi-temporal (`valid_from`, `valid_until`, `ACTIVE` / `SUPERSEDED`), reconciliación con salida estructurada y decaimiento exponencial.
+MVP para demostrar cómo resolver **Stale Memory** (contradicciones) y **Ceguera Temporal** frente a un RAG vectorial tradicional, con aislamiento multi-usuario (`user_id`), autenticación JWT + `bcrypt` y un flujo de baja latencia/bajo consumo de tokens.
 
-## Arquitectura
+## Estructura del Proyecto
 
-- **Backend (`/backend`):** Python + FastAPI + Pydantic v2 + SQLite + `numpy` + Gemini API (`google-genai`).
-- **Frontend (`/frontend`):** React + Vite + TypeScript (UI generada en **Lovable**) conectada a FastAPI.
+```text
+chronos-ai-memory/
+├── backend/
+│   ├── app/
+│   │   ├── auth.py         # bcrypt + JWT (HS256) y dependencia Bearer
+│   │   ├── baseline.py     # RAG vectorial estándar (solo INSERT)
+│   │   ├── bitemporal.py   # Reconciliador Write Path + Decay Read Path
+│   │   ├── config.py       # Configuración (JWT, CORS, Gemini/OpenAI, lambda)
+│   │   ├── database.py     # SQLite: users, facts (por user_id), baseline_facts
+│   │   ├── llm.py          # Análisis unificado, Structured Outputs y fallback
+│   │   ├── main.py         # FastAPI: /auth/*, /chat/compare, /memory/*
+│   │   └── schemas.py      # Modelos Pydantic estrictos
+│   └── tests/
+│       └── test_bitemporal.py
+├── frontend/               # React + Vite + TypeScript (tema corporativo blanco/negro/cobalto)
+├── start_backend.sh
+└── start_frontend.sh
+```
 
-### Fórmula de Re-ranking
-$$\text{Score} = (0.6 \cdot \text{Similitud\_Coseno}) + (0.3 \cdot e^{-\lambda \cdot \Delta t}) + (0.1 \cdot \text{Importancia})$$
+## Endpoints Clave
+
+- `POST /auth/register` — Registro con auto-login (retorna JWT + usuario)
+- `POST /auth/login` — Inicio de sesión con `email` o `username`
+- `GET /auth/me` — Perfil autenticado
+- `POST /chat/compare` — Recibe `{ message, simulated_date }` y ejecuta en paralelo RAG estándar y Memoria Bi-temporal
+- `GET /memory/facts` — Lista hechos `ACTIVE` y `SUPERSEDED` del usuario autenticado
+- `POST /memory/reset` — Reinicia la memoria de demo del usuario autenticado
 
 ## Arranque Rápido
 
-### 1. Backend (Puerto `8000`)
 ```bash
+# 1. Backend
 cd backend
-cp .env.example .env
-# Agrega tu GEMINI_API_KEY en .env (o usa USE_MOCK_LLM=true para probar sin API key)
+cp .env.example .env   # Configura GEMINI_API_KEY (u OPENAI_API_KEY) y JWT_SECRET
 uv sync
-cd ..
-./start_backend.sh
-```
-Documentación interactiva: `http://localhost:8000/docs`.
+cd .. && ./start_backend.sh
 
-### 2. Frontend (Puerto `5173`)
-```bash
+# 2. Frontend
 cd frontend
 cp .env.example .env
 npm install
-cd ..
-./start_frontend.sh
+cd .. && ./start_frontend.sh
 ```
-Abre en tu navegador: `http://localhost:5173`.
 
 ## Pruebas Automatizadas
 
 ```bash
-cd backend
-uv run pytest
+cd backend && uv run pytest -v
+cd frontend && npm run build
 ```

@@ -5,14 +5,14 @@ from datetime import datetime
 from app.database import MemoryStore
 from app.llm import LLMProvider
 from app.schemas import (
-    BaselineEngineResult,
+    BaselineCompareResult,
     BaselineFactRecord,
     BaselineRetrievedFact,
 )
 
 
 class BaselineRAGService:
-    """Standard append-only vector RAG used in the left demo panel."""
+    """Standard append-only vector RAG scoped by user_id."""
 
     def __init__(self, store: MemoryStore, llm: LLMProvider, top_k: int = 5) -> None:
         self.store = store
@@ -21,25 +21,36 @@ class BaselineRAGService:
 
     def ingest_facts(
         self,
+        user_id: str,
         fact_texts_with_embeddings: list[tuple[str, list[float]]],
-        simulated_now: datetime,
+        simulated_date: datetime,
     ) -> list[BaselineFactRecord]:
-        """Simply INSERT every incoming fact without conflict checking."""
+        """Simply INSERT every incoming fact without conflict resolution."""
         inserted: list[BaselineFactRecord] = []
         for fact_text, embedding in fact_texts_with_embeddings:
             record = self.store.insert_baseline_fact(
+                user_id=user_id,
                 fact_text=fact_text,
                 embedding=embedding,
-                created_at=simulated_now,
+                created_at=simulated_date,
             )
             inserted.append(record)
         return inserted
 
     def query(
-        self, question: str, query_embedding: list[float], simulated_now: datetime
-    ) -> BaselineEngineResult:
+        self,
+        user_id: str,
+        question: str,
+        query_embedding: list[float],
+        simulated_date: datetime,
+        added_count: int = 0,
+    ) -> BaselineCompareResult:
         """Retrieve top-k facts purely by cosine similarity ignoring time/validity."""
-        hits = self.store.search_baseline_facts(query_embedding, top_k=self.top_k)
+        hits = self.store.search_baseline_facts(
+            user_id=user_id,
+            query_embedding=query_embedding,
+            top_k=self.top_k,
+        )
         retrieved = [
             BaselineRetrievedFact(
                 id=fact.id,
@@ -53,6 +64,10 @@ class BaselineRAGService:
             question=question,
             context_facts=[item.fact_text for item in retrieved],
             mode_label="RAG Estándar",
-            simulated_now_iso=simulated_now.isoformat(),
+            simulated_date_iso=simulated_date.date().isoformat(),
         )
-        return BaselineEngineResult(answer=answer, retrieved=retrieved)
+        return BaselineCompareResult(
+            answer=answer,
+            added_count=added_count,
+            retrieved=retrieved,
+        )

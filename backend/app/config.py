@@ -1,4 +1,5 @@
 from functools import lru_cache
+import secrets
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,6 +16,11 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash"
     gemini_embedding_model: str = "gemini-embedding-001"
 
+    jwt_secret: str = secrets.token_urlsafe(32)
+    jwt_algorithm: str = "HS256"
+    jwt_expires_minutes: int = 1440
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
     lambda_decay: float = 0.03
     db_path: str = "chronos_mem.db"
     use_mock_llm: bool = False
@@ -26,6 +32,10 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    def get_cors_origins(self) -> list[str]:
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return origins or ["http://localhost:5173"]
 
 
 @lru_cache

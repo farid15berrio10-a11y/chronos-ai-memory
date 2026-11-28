@@ -4,15 +4,13 @@ import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 import numpy as np
 
-from app.schemas import BaselineFactRecord, FactRecord, FactStatus
-
-DEFAULT_BASE_TIME = datetime(2026, 11, 27, 10, 0, 0, tzinfo=timezone.utc)
+from app.schemas import BaselineFactRecord, FactRecord, FactStatus, UserPublic
 
 
 def to_utc(dt: datetime) -> datetime:
@@ -26,6 +24,8 @@ def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     """Compute cosine similarity between two embedding vectors safely."""
     a = np.asarray(vec_a, dtype=np.float32)
     b = np.asarray(vec_b, dtype=np.float32)
+    if a.shape != b.shape:
+        return 0.0
     norm_a = float(np.linalg.norm(a))
     norm_b = float(np.linalg.norm(b))
     if norm_a == 0.0 or norm_b == 0.0:
@@ -35,7 +35,7 @@ def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
 
 
 class MemoryStore:
-    """SQLite persistence layer for bi-temporal facts, baseline facts, and simulated clock."""
+    """SQLite persistence layer for users, user-isolated bi-temporal facts, and baseline RAG."""
 
     def __init__(self, db_path: str = "chronos_mem.db") -> None:
         self.db_path = db_path
@@ -66,94 +66,144 @@ class MemoryStore:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            # Handle clean upgrade if an older single-tenant facts table exists without user_id.
+            facts_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(facts)").fetchall()
+            }
+            if facts_cols and "user_id" not in facts_cols:
+                conn.execute("DROP TABLE IF EXISTS facts")
+                conn.execute("DROP TABLE IF EXISTS baseline_facts")
+
             conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS app_state (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    email TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS facts (
                     id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
                     fact_text TEXT NOT NULL,
                     embedding_json TEXT NOT NULL,
                     status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'SUPERSEDED')),
                     valid_from TEXT NOT NULL,
                     valid_until TEXT,
                     importance REAL NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_facts_user_status
+                ON facts(user_id, status);
 
                 CREATE TABLE IF NOT EXISTS baseline_facts (
                     id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
                     fact_text TEXT NOT NULL,
                     embedding_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_baseline_user
+                ON baseline_facts(user_id);
                 """
             )
-            self._ensure_clock_initialized(conn)
 
-    def _ensure_clock_initialized(self, conn: sqlite3.Connection) -> None:
-        now_iso = DEFAULT_BASE_TIME.isoformat()
-        conn.execute(
-            "INSERT OR IGNORE INTO app_state (key, value) VALUES ('base_time', ?)",
-            (now_iso,),
+    # ---------- Users ----------
+
+    @staticmethod
+    def _row_to_user(row: sqlite3.Row) -> UserPublic:
+        return UserPublic(
+            id=row["id"],
+            username=row["username"],
+            email=row["email"],
+            created_at=to_utc(datetime.fromisoformat(row["created_at"])),
         )
-        conn.execute(
-            "INSERT OR IGNORE INTO app_state (key, value) VALUES ('simulated_now', ?)",
-            (now_iso,),
+
+    def create_user(
+        self, username: str, email: str, password_hash: str
+    ) -> UserPublic:
+        """Persist a new user and return its public representation."""
+        user_id = str(uuid.uuid4())
+        created_at = datetime.now(timezone.utc)
+        normalized_email = email.strip().lower()
+        normalized_username = username.strip()
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (id, username, email, password_hash, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    normalized_username,
+                    normalized_email,
+                    password_hash,
+                    created_at.isoformat(),
+                ),
+            )
+
+        return UserPublic(
+            id=user_id,
+            username=normalized_username,
+            email=normalized_email,
+            created_at=created_at,
         )
 
-    def get_clock_state(self) -> tuple[datetime, datetime, int]:
-        """Return (base_time, simulated_now, days_elapsed)."""
+    def get_user_by_id(self, user_id: str) -> UserPublic | None:
+        """Return public user record by ID."""
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT key, value FROM app_state WHERE key IN ('base_time', 'simulated_now')"
-            ).fetchall()
-            state = {row["key"]: datetime.fromisoformat(row["value"]) for row in rows}
-            base_time = to_utc(state.get("base_time", DEFAULT_BASE_TIME))
-            simulated_now = to_utc(state.get("simulated_now", base_time))
-            days_elapsed = max(0, int((simulated_now - base_time).total_seconds() // 86400))
-            return base_time, simulated_now, days_elapsed
+            row = conn.execute(
+                "SELECT id, username, email, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        return self._row_to_user(row) if row is not None else None
 
-    def get_simulated_now(self) -> datetime:
-        """Return the current simulated timestamp."""
-        _, simulated_now, _ = self.get_clock_state()
-        return simulated_now
-
-    def advance_simulated_time(self, days: int) -> tuple[datetime, datetime, int]:
-        """Advance the simulated clock forward by the given number of days."""
-        base_time, simulated_now, _ = self.get_clock_state()
-        new_now = simulated_now + timedelta(days=days)
+    def get_user_auth_by_identifier(
+        self, identifier: str
+    ) -> tuple[UserPublic, str] | None:
+        """Fetch user + password_hash by email (case-insensitive) or username."""
+        ident = identifier.strip()
         with self._connect() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO app_state (key, value) VALUES ('simulated_now', ?)",
-                (new_now.isoformat(),),
-            )
-        days_elapsed = max(0, int((new_now - base_time).total_seconds() // 86400))
-        return base_time, new_now, days_elapsed
+            row = conn.execute(
+                """
+                SELECT id, username, email, password_hash, created_at
+                FROM users
+                WHERE lower(email) = lower(?) OR lower(username) = lower(?)
+                """,
+                (ident, ident),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_user(row), row["password_hash"]
 
-    def reset_all(self) -> tuple[datetime, datetime, int]:
-        """Clear all facts and reset the simulated clock back to Day 0."""
-        now_iso = DEFAULT_BASE_TIME.isoformat()
+    def user_exists(self, username: str, email: str) -> tuple[bool, bool]:
+        """Check whether username or email is already registered."""
         with self._connect() as conn:
-            conn.execute("DELETE FROM facts")
-            conn.execute("DELETE FROM baseline_facts")
-            conn.execute(
-                "INSERT OR REPLACE INTO app_state (key, value) VALUES ('base_time', ?)",
-                (now_iso,),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO app_state (key, value) VALUES ('simulated_now', ?)",
-                (now_iso,),
-            )
-        return DEFAULT_BASE_TIME, DEFAULT_BASE_TIME, 0
+            u_row = conn.execute(
+                "SELECT 1 FROM users WHERE lower(username) = lower(?)",
+                (username.strip(),),
+            ).fetchone()
+            e_row = conn.execute(
+                "SELECT 1 FROM users WHERE lower(email) = lower(?)",
+                (email.strip(),),
+            ).fetchone()
+        return u_row is not None, e_row is not None
+
+    # ---------- Bi-temporal Facts (User-Isolated) ----------
 
     @staticmethod
     def _row_to_fact(row: sqlite3.Row) -> FactRecord:
         return FactRecord(
             id=row["id"],
+            user_id=row["user_id"],
             fact_text=row["fact_text"],
             status=row["status"],
             valid_from=to_utc(datetime.fromisoformat(row["valid_from"])),
@@ -168,6 +218,7 @@ class MemoryStore:
 
     def insert_fact(
         self,
+        user_id: str,
         fact_text: str,
         embedding: list[float],
         valid_from: datetime,
@@ -176,7 +227,7 @@ class MemoryStore:
         status: FactStatus = "ACTIVE",
         valid_until: datetime | None = None,
     ) -> FactRecord:
-        """Insert a new versioned fact into the bi-temporal table."""
+        """Insert a new versioned fact scoped to user_id."""
         fact_id = str(uuid.uuid4())[:8]
         vf = to_utc(valid_from)
         vu = to_utc(valid_until) if valid_until is not None else None
@@ -186,11 +237,13 @@ class MemoryStore:
             conn.execute(
                 """
                 INSERT INTO facts (
-                    id, fact_text, embedding_json, status, valid_from, valid_until, importance, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    id, user_id, fact_text, embedding_json, status,
+                    valid_from, valid_until, importance, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     fact_id,
+                    user_id,
                     fact_text,
                     json.dumps(embedding),
                     status,
@@ -203,6 +256,7 @@ class MemoryStore:
 
         return FactRecord(
             id=fact_id,
+            user_id=user_id,
             fact_text=fact_text,
             status=status,
             valid_from=vf,
@@ -211,51 +265,64 @@ class MemoryStore:
             created_at=ca,
         )
 
-    def supersede_fact(self, fact_id: str, valid_until: datetime) -> FactRecord | None:
-        """Close the validity window of an existing ACTIVE fact without deleting it."""
+    def supersede_fact(
+        self, user_id: str, fact_id: str, valid_until: datetime
+    ) -> FactRecord | None:
+        """Close the validity window of an ACTIVE fact belonging to user_id."""
         vu = to_utc(valid_until)
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE facts
                 SET status = 'SUPERSEDED', valid_until = ?
-                WHERE id = ? AND status = 'ACTIVE'
+                WHERE id = ? AND user_id = ? AND status = 'ACTIVE'
                 """,
-                (vu.isoformat(), fact_id),
+                (vu.isoformat(), fact_id, user_id),
             )
-            row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM facts WHERE id = ? AND user_id = ?",
+                (fact_id, user_id),
+            ).fetchone()
             return self._row_to_fact(row) if row is not None else None
 
-    def list_facts(self, status: FactStatus | None = None) -> list[FactRecord]:
-        """List all facts ordered by creation time descending."""
+    def list_facts(
+        self, user_id: str, status: FactStatus | None = None
+    ) -> list[FactRecord]:
+        """List facts for user_id ordered newest first."""
         with self._connect() as conn:
             if status is None:
                 rows = conn.execute(
-                    "SELECT * FROM facts ORDER BY created_at DESC, rowid DESC"
+                    "SELECT * FROM facts WHERE user_id = ? ORDER BY created_at DESC, rowid DESC",
+                    (user_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM facts WHERE status = ? ORDER BY created_at DESC, rowid DESC",
-                    (status,),
+                    "SELECT * FROM facts WHERE user_id = ? AND status = ? ORDER BY created_at DESC, rowid DESC",
+                    (user_id, status),
                 ).fetchall()
             return [self._row_to_fact(r) for r in rows]
 
     def search_facts(
         self,
+        user_id: str,
         query_embedding: list[float],
         status_filter: FactStatus | None = "ACTIVE",
         target_start: datetime | None = None,
         target_end: datetime | None = None,
         top_k: int = 5,
     ) -> list[tuple[FactRecord, float]]:
-        """Retrieve top-k facts ranked by cosine similarity with optional status and temporal filters."""
+        """Retrieve top-k user facts ranked by cosine similarity with optional temporal filter."""
         with self._connect() as conn:
             if status_filter is not None:
                 rows = conn.execute(
-                    "SELECT * FROM facts WHERE status = ?", (status_filter,)
+                    "SELECT * FROM facts WHERE user_id = ? AND status = ?",
+                    (user_id, status_filter),
                 ).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM facts").fetchall()
+                rows = conn.execute(
+                    "SELECT * FROM facts WHERE user_id = ?",
+                    (user_id,),
+                ).fetchall()
 
         scored: list[tuple[FactRecord, float]] = []
         t_start = to_utc(target_start) if target_start is not None else None
@@ -276,31 +343,37 @@ class MemoryStore:
         scored.sort(key=lambda item: item[1], reverse=True)
         return scored[:top_k]
 
+    # ---------- Baseline RAG Facts (User-Isolated) ----------
+
     def insert_baseline_fact(
-        self, fact_text: str, embedding: list[float], created_at: datetime
+        self, user_id: str, fact_text: str, embedding: list[float], created_at: datetime
     ) -> BaselineFactRecord:
-        """Insert a fact into the standard append-only RAG store."""
+        """Insert a fact into the append-only baseline store for user_id."""
         fact_id = f"base-{str(uuid.uuid4())[:6]}"
         ca = to_utc(created_at)
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO baseline_facts (id, fact_text, embedding_json, created_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO baseline_facts (id, user_id, fact_text, embedding_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (fact_id, fact_text, json.dumps(embedding), ca.isoformat()),
+                (fact_id, user_id, fact_text, json.dumps(embedding), ca.isoformat()),
             )
-        return BaselineFactRecord(id=fact_id, fact_text=fact_text, created_at=ca)
+        return BaselineFactRecord(
+            id=fact_id, user_id=user_id, fact_text=fact_text, created_at=ca
+        )
 
-    def list_baseline_facts(self) -> list[BaselineFactRecord]:
-        """List all append-only baseline facts."""
+    def list_baseline_facts(self, user_id: str) -> list[BaselineFactRecord]:
+        """List all append-only baseline facts for user_id."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, fact_text, created_at FROM baseline_facts ORDER BY created_at DESC, rowid DESC"
+                "SELECT id, user_id, fact_text, created_at FROM baseline_facts WHERE user_id = ? ORDER BY created_at DESC, rowid DESC",
+                (user_id,),
             ).fetchall()
         return [
             BaselineFactRecord(
                 id=r["id"],
+                user_id=r["user_id"],
                 fact_text=r["fact_text"],
                 created_at=to_utc(datetime.fromisoformat(r["created_at"])),
             )
@@ -308,16 +381,20 @@ class MemoryStore:
         ]
 
     def search_baseline_facts(
-        self, query_embedding: list[float], top_k: int = 5
+        self, user_id: str, query_embedding: list[float], top_k: int = 5
     ) -> list[tuple[BaselineFactRecord, float]]:
-        """Retrieve top-k facts from the baseline store by cosine similarity only."""
+        """Retrieve top-k user facts from the baseline store by cosine similarity only."""
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM baseline_facts").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM baseline_facts WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
 
         scored: list[tuple[BaselineFactRecord, float]] = []
         for row in rows:
             fact = BaselineFactRecord(
                 id=row["id"],
+                user_id=row["user_id"],
                 fact_text=row["fact_text"],
                 created_at=to_utc(datetime.fromisoformat(row["created_at"])),
             )
@@ -327,3 +404,10 @@ class MemoryStore:
 
         scored.sort(key=lambda item: item[1], reverse=True)
         return scored[:top_k]
+
+    def reset_user_memory(self, user_id: str) -> int:
+        """Delete only the given user's facts and baseline_facts."""
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM facts WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM baseline_facts WHERE user_id = ?", (user_id,))
+            return cur.rowcount

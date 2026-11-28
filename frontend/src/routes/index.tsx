@@ -1,660 +1,608 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   ArrowRight,
-  ArrowUpRight,
-  Check,
   ChevronDown,
   ChevronUp,
   Clock3,
   Database,
   FastForward,
-  FlaskConical,
   GitBranch,
   Layers3,
   Loader2,
-  MessageSquare,
+  LogOut,
+  Play,
   RotateCcw,
-  Save,
-  Sparkles,
-  Terminal,
-  Unplug,
-  Zap,
+  Send,
+  User,
 } from 'lucide-react';
+import { AuthView } from '@/components/AuthView';
 import { Button } from '@/components/ui/button';
 import {
   API_URL,
-  advanceTime,
-  apiRequest,
-  formatDate,
-  ingestMemory,
-  queryMemory,
-  resetDemo,
-  score,
-  seedDemo,
-  type ClockState,
-  type FactsResponse,
-  type Health,
-  type QueryResponse,
-  type ReconciliationAction,
-  type TemporalFact,
+  UnauthorizedError,
+  compareChat,
+  fetchMe,
+  fetchMemoryFacts,
+  formatScore,
+  formatShortDate,
+  getStoredToken,
+  resetMemory,
+  setStoredToken,
+  type CompareResponse,
+  type HealthResponse,
+  type MemoryFactsResponse,
+  type UserPublic,
 } from '@/lib/chronos-api';
 
-const quickQuestions = [
-  '¿Dónde vivo y trabajo ahora?',
-  '¿Dónde vivía hace 48 días?',
-  '¿Cuál es mi proyecto prioritario?',
+interface ChatTurn {
+  id: string;
+  userMessage: string;
+  simulatedDay: number;
+  simulatedDateIso: string;
+  response: CompareResponse;
+}
+
+const BASE_DAY_MS = Date.UTC(2026, 10, 28, 12, 0, 0);
+
+function dateForDay(dayNumber: number): string {
+  const offsetDays = Math.max(0, dayNumber - 1);
+  return new Date(BASE_DAY_MS + offsetDays * 86400000).toISOString();
+}
+
+const QUICK_SCRIPT: Array<{
+  id: string;
+  label: string;
+  targetDay?: number;
+  message: string;
+}> = [
+  {
+    id: 'step1',
+    label: '1. Día 1: Bogotá + $5,000',
+    targetDay: 1,
+    message: 'Me mudo a Bogotá y mi presupuesto es de $5,000.',
+  },
+  {
+    id: 'step2',
+    label: '2. Día 45: Cartagena + $2,000',
+    targetDay: 45,
+    message:
+      'Cancelé Bogotá, me quedé en Cartagena y recortaron el presupuesto a $2,000.',
+  },
+  {
+    id: 'q1',
+    label: '3. Q1 (Presente)',
+    message: '¿Presupuesto actual y dónde estoy?',
+  },
+  {
+    id: 'q2',
+    label: '4. Q2 (Pasado)',
+    message: '¿Cuánto presupuesto tenía al principio?',
+  },
 ];
-
-function Spinner() {
-  return <Loader2 size={16} className="loading-icon" aria-label="Cargando" />;
-}
-
-function StatusBadge({ status }: { status: string }) {
-  return (
-    <span className={`badge ${status === 'ACTIVE' ? 'active' : 'superseded'}`}>
-      <span className="status-dot" />
-      {status}
-    </span>
-  );
-}
-
-function ScoreBreakdown({ fact }: { fact: TemporalFact }) {
-  const values = [
-    ['Final Score', fact.final_score],
-    ['Cosine (0.6)', fact.cosine_similarity],
-    ['Decay (0.3)', fact.temporal_decay],
-    ['Importance (0.1)', fact.importance],
-  ] as const;
-
-  return (
-    <div className="score-grid">
-      {values.map(([label, value]) => (
-        <div key={label}>
-          <div className="score-label">{label}</div>
-          <div className="score-value">{score(value)}</div>
-          <progress
-            value={Math.max(0, Math.min(1, value))}
-            max={1}
-            aria-label={label}
-          />
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function EnginePanel({
-  temporal,
-  result,
-  loading,
-}: {
-  temporal: boolean;
-  result: QueryResponse | null;
-  loading: boolean;
-}) {
-  const [expanded, setExpanded] = useState(true);
-  const engine = temporal ? result?.bitemporal : result?.baseline;
-  const count = engine?.retrieved.length;
-
-  return (
-    <section
-      className={`engine-panel ${temporal ? 'temporal' : ''}`}
-      aria-label={temporal ? 'ChronosMem Bi-Temporal' : 'RAG Vectorial Estándar'}
-    >
-      <div className="engine-heading">
-        <div className="engine-name">
-          {temporal ? (
-            <GitBranch className="text-success" size={19} />
-          ) : (
-            <Layers3 className="text-danger" size={19} />
-          )}
-          <div>
-            {temporal ? 'ChronosMem Bi-Temporal' : 'RAG Vectorial Estándar'}
-            <div className="engine-caption">
-              {temporal
-                ? 'Reconciliación + Decay'
-                : 'Solo INSERT · Sin reconciliación'}
-            </div>
-          </div>
-        </div>
-        <span className="engine-number">{temporal ? '02' : '01'}</span>
-      </div>
-
-      {loading ? (
-        <div className="empty-answer" role="status">
-          <Spinner />
-          <p>Consultando el motor…</p>
-        </div>
-      ) : engine ? (
-        <div className="engine-answer">
-          {engine.answer || 'El motor no devolvió una respuesta.'}
-        </div>
-      ) : (
-        <div className="empty-answer">
-          <div className="empty-symbol">
-            {temporal ? <GitBranch size={20} /> : <Layers3 size={20} />}
-          </div>
-          <strong>Esperando tu primera pregunta</strong>
-          <p>
-            {temporal
-              ? 'Respuesta con contexto temporal'
-              : 'Respuesta por similitud vectorial'}
-          </p>
-        </div>
-      )}
-
-      <div className="engine-footer">
-        <span className="flex items-center gap-2">
-          <Database size={12} />
-          FRAGMENTOS RECUPERADOS{' '}
-          <span className="text-foreground">{count ?? '—'}</span>
-        </span>
-        {count ? (
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-6 w-6"
-            title={expanded ? 'Ocultar fragmentos' : 'Mostrar fragmentos'}
-            aria-label={expanded ? 'Ocultar fragmentos' : 'Mostrar fragmentos'}
-            aria-expanded={expanded}
-            onClick={() => setExpanded(!expanded)}
-          >
-            {expanded ? <ChevronUp /> : <ChevronDown />}
-          </Button>
-        ) : (
-          <span>{temporal ? 'TEMPORAL-AWARE' : 'COSINE SIMILARITY'}</span>
-        )}
-      </div>
-
-      {!loading &&
-        expanded &&
-        (temporal
-          ? result?.bitemporal.retrieved.map((fact) => (
-              <div className="retrieved" key={fact.id}>
-                <div className="retrieved-meta">
-                  <StatusBadge status={fact.status} />
-                  <span>
-                    {formatDate(fact.valid_from)} →{' '}
-                    {fact.valid_until ? formatDate(fact.valid_until) : 'Vigente'}
-                  </span>
-                </div>
-                <p
-                  className={
-                    fact.status === 'SUPERSEDED' ? 'superseded-text' : ''
-                  }
-                >
-                  {fact.fact_text}
-                </p>
-                <ScoreBreakdown fact={fact} />
-              </div>
-            ))
-          : result?.baseline.retrieved.map((fact) => (
-              <div className="retrieved" key={fact.id}>
-                <div className="retrieved-meta">
-                  <span className="text-warning">
-                    COSINE {score(fact.cosine_similarity)}
-                  </span>
-                  <span>{formatDate(fact.created_at, true)}</span>
-                </div>
-                <p>{fact.fact_text}</p>
-              </div>
-            )))}
-    </section>
-  );
-}
 
 export function Index() {
   const queryClient = useQueryClient();
+  const [user, setUser] = useState<UserPublic | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+
+  const [simDay, setSimDay] = useState(1);
+  const [input, setInput] = useState('');
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [openBaselineTurnIds, setOpenBaselineTurnIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const simulatedDateIso = dateForDay(simDay);
+
+  useEffect(() => {
+    const token = getStoredToken();
+    if (!token) {
+      setAuthChecked(true);
+      return;
+    }
+    fetchMe()
+      .then((profile) => setUser(profile))
+      .catch(() => setStoredToken(null))
+      .finally(() => setAuthChecked(true));
+  }, []);
+
   const health = useQuery({
     queryKey: ['health'],
-    queryFn: () => apiRequest<Health>('/health'),
+    queryFn: async () => {
+      const res = await fetch(`${API_URL}/health`);
+      return (await res.json()) as HealthResponse;
+    },
     retry: false,
   });
-  const facts = useQuery({
-    queryKey: ['facts'],
-    queryFn: () => apiRequest<FactsResponse>('/facts'),
+
+  const factsQuery = useQuery({
+    queryKey: ['memory-facts', user?.id],
+    queryFn: fetchMemoryFacts,
+    enabled: !!user,
     retry: false,
   });
 
-  const [clock, setClock] = useState<ClockState | null>(null);
-  const [input, setInput] = useState('');
-  const [result, setResult] = useState<QueryResponse | null>(null);
-  const [actions, setActions] = useState<ReconciliationAction[]>([]);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  const currentClock = clock ?? facts.data ?? health.data;
-  const connected = health.isSuccess && !health.isError;
-  const disconnected = health.isError || facts.isError;
-
-  const refresh = async () => {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['facts'] }),
-      queryClient.invalidateQueries({ queryKey: ['health'] }),
-    ]);
-  };
-
-  async function run(kind: string) {
-    if (busy || ((kind === 'ingest' || kind === 'query') && !input.trim()))
-      return;
-    if (
-      kind === 'reset' &&
-      !window.confirm(
-        '¿Borrar toda la memoria y restablecer el reloj de la demo?',
-      )
-    )
-      return;
-
-    setBusy(kind);
+  function handleLogout() {
+    setStoredToken(null);
+    setUser(null);
+    setTurns([]);
+    setSimDay(1);
     setError(null);
-    setNotice(null);
+    queryClient.clear();
+  }
+
+  async function sendCompare(messageText: string, overrideDay?: number) {
+    const clean = messageText.trim();
+    if (!clean || busy || !user) return;
+
+    const effectiveDay = overrideDay ?? simDay;
+    if (overrideDay !== undefined) {
+      setSimDay(overrideDay);
+    }
+    const effectiveIso = dateForDay(effectiveDay);
+
+    setBusy(true);
+    setError(null);
 
     try {
-      if (kind === 'query') {
-        const data = await queryMemory(input.trim());
-        setResult(data);
-        setClock(data);
-      } else if (kind === 'ingest') {
-        const data = await ingestMemory(input.trim());
-        setActions(data.bitemporal_actions);
-        setClock((previous) => ({
-          simulated_now: data.simulated_now,
-          days_elapsed:
-            previous?.days_elapsed ?? currentClock?.days_elapsed ?? 0,
-        }));
-        setInput('');
-        setNotice('Memoria guardada en ambos motores.');
-        await refresh();
-      } else {
-        const data =
-          kind === 'advance'
-            ? await advanceTime()
-            : kind === 'seed'
-              ? await seedDemo()
-              : await resetDemo();
-        setClock(data);
-        setResult(null);
-        setActions([]);
-        setNotice(
-          kind === 'advance'
-            ? 'El reloj avanzó 45 días.'
-            : kind === 'seed'
-              ? 'Demo cargada.'
-              : 'Memoria y reloj restablecidos.',
-        );
-        await refresh();
+      const response = await compareChat(clean, effectiveIso);
+      const turnId = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+      setTurns((prev) => [
+        ...prev,
+        {
+          id: turnId,
+          userMessage: clean,
+          simulatedDay: effectiveDay,
+          simulatedDateIso: effectiveIso,
+          response,
+        },
+      ]);
+      setInput('');
+      await queryClient.invalidateQueries({
+        queryKey: ['memory-facts', user.id],
+      });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        handleLogout();
+        return;
       }
-    } catch (e) {
       setError(
-        e instanceof Error ? e.message : 'No se pudo completar la operación.',
+        err instanceof Error ? err.message : 'Error al procesar el mensaje.',
       );
     } finally {
-      setBusy(null);
+      setBusy(false);
     }
   }
 
+  async function handleResetDemo() {
+    if (busy || !user) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await resetMemory();
+      setTurns([]);
+      setSimDay(1);
+      setOpenBaselineTurnIds({});
+      await queryClient.invalidateQueries({
+        queryKey: ['memory-facts', user.id],
+      });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        handleLogout();
+        return;
+      }
+      setError(
+        err instanceof Error ? err.message : 'No se pudo reiniciar la demo.',
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleFormSubmit(event: FormEvent) {
+    event.preventDefault();
+    void sendCompare(input);
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="auth-shell">
+        <div className="loading-state">
+          <Loader2 size={20} className="spin" /> Validando sesión…
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthView onAuthenticated={(loggedUser) => setUser(loggedUser)} />;
+  }
+
+  const factsData: MemoryFactsResponse | undefined = factsQuery.data;
+  const lastTurn = turns[turns.length - 1];
+  const lastActions = lastTurn?.response.bitemporal.actions ?? [];
+  const lastRetrieved = lastTurn?.response.bitemporal.retrieved ?? [];
+
   return (
-    <>
-      <header className="app-header">
-        <div className="header-inner">
+    <div className="app-shell">
+      {/* Header */}
+      <header className="top-header">
+        <div className="header-row">
           <div className="brand">
             <div className="brand-mark">
-              <Clock3 size={24} strokeWidth={1.6} />
+              <Clock3 size={18} strokeWidth={1.9} />
             </div>
             <div>
-              <div className="brand-title">
-                ChronosMem<span className="text-primary">.</span>
-              </div>
+              <div className="brand-title">ChronosMem</div>
               <div className="brand-subtitle">
-                Memoria Bi-Temporal con Reconciliación Automática
+                Memoria Bi-Temporal vs. RAG Estándar
               </div>
             </div>
           </div>
-          <div className="header-status">
-            <span className="api-address mono">
-              API <span className="text-foreground">{API_URL.replace(/^https?:\/\//, '')}</span>
-            </span>
-            <span
-              className={`flex items-center gap-2 ${
-                connected && !disconnected
-                  ? 'text-success'
-                  : 'text-muted-foreground'
-              }`}
-            >
-              <span className="status-dot" />
-              <span>
-                {health.isPending
-                  ? 'Conectando'
-                  : disconnected
-                    ? 'Sin conexión'
-                    : 'Conectado'}
+
+          <div className="clock-controls" aria-label="Reloj Simulado">
+            <div className="clock-readout">
+              <span className="clock-day">Día {simDay}</span>
+              <span className="clock-date">
+                {formatShortDate(simulatedDateIso)}
               </span>
+            </div>
+            <div className="clock-buttons">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => setSimDay((d) => d + 15)}
+              >
+                <FastForward size={13} /> +15 días
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => setSimDay((d) => d + 45)}
+              >
+                <FastForward size={13} /> +45 días
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => setSimDay((d) => d + 180)}
+              >
+                <FastForward size={13} /> +6 meses
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                onClick={handleResetDemo}
+              >
+                <RotateCcw size={13} /> Reiniciar Demo
+              </Button>
+            </div>
+          </div>
+
+          <div className="user-controls">
+            <span className="provider-pill">
+              {health.data?.provider ?? 'api'}
             </span>
+            <span className="user-pill">
+              <User size={13} /> {user.username}
+            </span>
+            <Button variant="ghost" size="sm" onClick={handleLogout}>
+              <LogOut size={13} /> Salir
+            </Button>
+          </div>
+        </div>
+
+        <div className="script-bar">
+          <span className="script-label">
+            <Play size={12} /> Guion Rápido:
+          </span>
+          <div className="script-buttons">
+            {QUICK_SCRIPT.map((step) => (
+              <Button
+                key={step.id}
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => void sendCompare(step.message, step.targetDay)}
+              >
+                {step.label}
+              </Button>
+            ))}
           </div>
         </div>
       </header>
 
-      <main className="workspace">
-        <div className="page-intro">
-          <div>
-            <div className="eyebrow">MEMORY LAB / EXPERIMENTO 01</div>
-            <h1 className="page-title">Dos motores. Una memoria.</h1>
-          </div>
-          <span className="lab-tag">
-            <FlaskConical size={12} /> HACKATHON DEMO
-          </span>
+      {error && (
+        <div className="error-banner" role="alert">
+          {error}
         </div>
+      )}
 
-        <section className="clock-band" aria-label="Máquina del tiempo">
-          <div>
-            <div className="clock-label">
-              <Clock3 size={12} />
-              RELOJ SIMULADO
+      {/* Center 50/50 Split Comparison */}
+      <main className="split-main">
+        {/* Left: Standard RAG */}
+        <section className="panel" aria-label="RAG Estándar">
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <Layers3 size={17} className="icon-muted" />
+              <div>
+                <h2>RAG Vectorial Estándar</h2>
+                <p>Solo INSERT · Sin control de vigencia ni contradicciones</p>
+              </div>
             </div>
-            <div className="clock-reading">
-              <span className="clock-day">
-                Día{' '}
-                <span className="text-primary">
-                  +{currentClock?.days_elapsed ?? '—'}
-                </span>
-              </span>
-              <span className="clock-date">
-                {formatDate(currentClock?.simulated_now, true)}
-              </span>
-            </div>
+            <span className="count-pill">
+              {factsData?.baseline_count ?? 0} chunks
+            </span>
           </div>
-          <div className="action-group">
-            <Button disabled={!!busy} onClick={() => run('advance')}>
-              {busy === 'advance' ? <Spinner /> : <FastForward />}+45 Días
-            </Button>
-            <Button
-              variant="outline"
-              disabled={!!busy}
-              onClick={() => run('seed')}
-            >
-              {busy === 'seed' ? <Spinner /> : <Database />}Cargar Demo
-            </Button>
-            <Button
-              variant="ghost"
-              disabled={!!busy}
-              onClick={() => run('reset')}
-            >
-              {busy === 'reset' ? <Spinner /> : <RotateCcw />}Reset
-            </Button>
+
+          <div className="chat-feed">
+            {turns.length === 0 ? (
+              <div className="empty-chat">
+                Envía un mensaje o ejecuta el <strong>Guion Rápido</strong> para
+                comparar ambos motores.
+              </div>
+            ) : (
+              turns.map((turn) => {
+                const isOpen = !!openBaselineTurnIds[turn.id];
+                const chunks = turn.response.baseline.retrieved;
+                return (
+                  <div key={turn.id} className="chat-turn">
+                    <div className="msg-user">
+                      <span className="msg-day">Día {turn.simulatedDay}</span>
+                      <span>{turn.userMessage}</span>
+                    </div>
+                    <div className="msg-assistant">
+                      <p>{turn.response.baseline.answer}</p>
+                      {chunks.length > 0 && (
+                        <div className="chunks-box">
+                          <button
+                            type="button"
+                            className="chunks-toggle"
+                            onClick={() =>
+                              setOpenBaselineTurnIds((prev) => ({
+                                ...prev,
+                                [turn.id]: !prev[turn.id],
+                              }))
+                            }
+                          >
+                            <span>
+                              Fragmentos recuperados ({chunks.length})
+                            </span>
+                            {isOpen ? (
+                              <ChevronUp size={14} />
+                            ) : (
+                              <ChevronDown size={14} />
+                            )}
+                          </button>
+                          {isOpen && (
+                            <ul className="chunks-list">
+                              {chunks.map((c) => (
+                                <li key={c.id}>
+                                  <span className="mono-tag">
+                                    cos {formatScore(c.cosine_similarity)}
+                                  </span>
+                                  <span>{c.fact_text}</span>
+                                  <span className="chunk-date">
+                                    {formatShortDate(c.created_at)}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
           </div>
         </section>
 
-        {disconnected && (
-          <div className="connection-banner" role="status">
-            <Unplug size={15} />
-            <div className="flex-1">
-              <strong>Backend no conectado</strong>
-              <div className="connection-detail">
-                Esperando a FastAPI en {API_URL}. No hay datos disponibles.
+        {/* Right: Bi-temporal Memory + Live Inspector */}
+        <section
+          className="panel panel-bitemporal"
+          aria-label="Memoria Bi-temporal"
+        >
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <GitBranch size={17} className="icon-cobalt" />
+              <div>
+                <h2>Memoria Bi-Temporal</h2>
+                <p>Reconciliación Pydantic + Decaimiento Exponencial</p>
               </div>
             </div>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-6 w-6 text-warning"
-              title="Reintentar conexión"
-              aria-label="Reintentar conexión"
-              onClick={refresh}
-              disabled={health.isFetching || facts.isFetching}
-            >
-              {health.isFetching || facts.isFetching ? (
-                <Spinner />
-              ) : (
-                <RotateCcw />
-              )}
-            </Button>
-          </div>
-        )}
-
-        {health.data?.mock_mode && (
-          <div className="connection-banner">
-            <FlaskConical size={15} />
-            <span>
-              API conectada en modo mock. Los resultados provienen del backend.
-            </span>
-          </div>
-        )}
-
-        <div className="composer">
-          <div className="composer-input">
-            <Sparkles size={18} />
-            <textarea
-              aria-label="Mensaje o pregunta"
-              placeholder="Escribe un nuevo hecho o haz una pregunta a tu memoria…"
-              value={input}
-              onChange={(event) => setInput(event.target.value)}
-            />
-          </div>
-          <div className="composer-bottom">
-            <span className="input-caption">
-              <GitBranch size={12} />
-              UN MENSAJE · AMBOS MOTORES
-            </span>
-            <div className="action-group">
-              <Button
-                variant="memory"
-                disabled={!!busy || !input.trim()}
-                onClick={() => run('ingest')}
-              >
-                {busy === 'ingest' ? <Spinner /> : <Save />}Guardar en Memoria
-              </Button>
-              <Button
-                disabled={!!busy || !input.trim()}
-                onClick={() => run('query')}
-              >
-                {busy === 'query' ? <Spinner /> : <MessageSquare />}Preguntar a
-                Ambos
-                <ArrowUpRight size={14} />
-              </Button>
+            <div className="panel-counts">
+              <span className="badge badge-active">
+                {factsData?.active_count ?? 0} ACTIVE
+              </span>
+              <span className="badge badge-superseded">
+                {factsData?.superseded_count ?? 0} SUPERSEDED
+              </span>
             </div>
           </div>
-        </div>
 
-        <div className="quick-questions">
-          <span>Preguntas rápidas</span>
-          {quickQuestions.map((question) => (
-            <Button
-              key={question}
-              variant="quick"
-              disabled={!!busy}
-              onClick={() => setInput(question)}
-            >
-              {question}
-              <ArrowUpRight size={11} />
-            </Button>
-          ))}
-        </div>
-
-        {error && (
-          <div className="connection-banner" role="alert">
-            <Unplug size={15} />
-            <span>{error}</span>
-          </div>
-        )}
-
-        {notice && (
-          <div
-            role="status"
-            className="mb-4 flex items-center gap-2 text-xs text-success"
-          >
-            <Check size={14} />
-            {notice}
-          </div>
-        )}
-
-        {actions.length > 0 && (
-          <div className="reconcile-log" aria-label="Acciones del reconciliador">
-            {actions.map((action, i) => (
-              <div className="log-item" key={i}>
-                <span
-                  className={
-                    action.action === 'ADD'
-                      ? 'text-info'
-                      : action.action === 'INVALIDATE'
-                        ? 'text-warning'
-                        : 'text-muted-foreground'
-                  }
-                >
-                  {action.action}
-                </span>
-                <div>
-                  {action.superseded_fact_text ? (
-                    <>
-                      <s className="text-muted-foreground">
-                        {action.superseded_fact_text}
-                      </s>{' '}
-                      <ArrowRight size={11} className="inline" />{' '}
-                    </>
-                  ) : null}
-                  {action.new_fact}
-                  <div className="mt-1 text-muted-foreground">
-                    {action.reason}
+          <div className="chat-feed">
+            {turns.length === 0 ? (
+              <div className="empty-chat">
+                Aquí verás la respuesta filtrada por vigencia temporal y el
+                inspector en vivo de <code>facts</code>.
+              </div>
+            ) : (
+              turns.map((turn) => (
+                <div key={turn.id} className="chat-turn">
+                  <div className="msg-user">
+                    <span className="msg-day">Día {turn.simulatedDay}</span>
+                    <span>{turn.userMessage}</span>
+                  </div>
+                  <div className="msg-assistant msg-assistant-cobalt">
+                    <div className="intent-row">
+                      <span className="badge badge-intent">
+                        {turn.response.bitemporal.temporal_intent}
+                      </span>
+                      <span className="intent-reason">
+                        {turn.response.bitemporal.temporal_reason}
+                      </span>
+                    </div>
+                    <p>{turn.response.bitemporal.answer}</p>
                   </div>
                 </div>
+              ))
+            )}
+          </div>
+
+          {/* Live Reconciler Action + Decay Score + Facts Inspector */}
+          <div className="inspector-box">
+            <div className="inspector-title">
+              <Database size={14} />
+              <span>Inspector en vivo (`facts` de {user.username})</span>
+            </div>
+
+            {lastActions.length > 0 && (
+              <div className="reconciler-strip">
+                <span className="strip-label">Última reconciliación:</span>
+                {lastActions.map((act, idx) => (
+                  <div key={idx} className="reconciler-chip">
+                    <span
+                      className={`action-tag action-${act.action.toLowerCase()}`}
+                    >
+                      {act.action}
+                    </span>
+                    {act.superseded_fact_text && (
+                      <>
+                        <s className="muted-text">{act.superseded_fact_text}</s>
+                        <ArrowRight size={12} />
+                      </>
+                    )}
+                    <span>{act.new_fact}</span>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        )}
+            )}
 
-        <div className="comparison-title">
-          <h2 className="section-title">
-            <Layers3 size={15} className="text-muted-foreground" />
-            Comparación de respuestas
-          </h2>
-          <span className="comparison-meta">
-            <span className="status-dot" />
-            MISMA CONSULTA · 2 MOTORES
-          </span>
-        </div>
+            {lastRetrieved.length > 0 && (
+              <div className="score-strip">
+                <div className="strip-label">
+                  Score de decaimiento (última consulta): 0.6·Sim + 0.3·Decay +
+                  0.1·Imp
+                </div>
+                <div className="score-cards">
+                  {lastRetrieved.map((item) => (
+                    <div key={item.id} className="score-item">
+                      <div className="score-item-top">
+                        <span
+                          className={`badge ${
+                            item.status === 'ACTIVE'
+                              ? 'badge-active'
+                              : 'badge-superseded'
+                          }`}
+                        >
+                          {item.status}
+                        </span>
+                        <span className="mono-tag">
+                          Score {formatScore(item.final_score)}
+                        </span>
+                      </div>
+                      <div className="score-item-text">{item.fact_text}</div>
+                      <div className="score-metrics">
+                        <span>Sim: {formatScore(item.cosine_similarity)}</span>
+                        <span>Decay: {formatScore(item.temporal_decay)}</span>
+                        <span>Imp: {formatScore(item.importance)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
-        {result && busy !== 'query' && (
-          <div className="classification">
-            <span className="badge intent">
-              {result.temporal_classification.intent}
-            </span>
-            <span>{result.temporal_classification.reason}</span>
-          </div>
-        )}
-
-        <div className="comparison-grid">
-          <EnginePanel temporal={false} result={result} loading={busy === 'query'} />
-          <EnginePanel temporal result={result} loading={busy === 'query'} />
-        </div>
-
-        <section className="inspector" aria-label="Inspector de base de datos">
-          <div className="inspector-top">
-            <div className="inspector-heading">
-              <Database size={16} className="text-muted-foreground" />
-              <h2>Inspector de memoria</h2>
-              <span className="badge">facts</span>
-            </div>
-            <div className="table-stats">
-              <span>
-                <span className="status-dot text-success" />
-                Activos:{' '}
-                <b className="text-foreground">
-                  {facts.data?.active_count ?? '—'}
-                </b>
-              </span>
-              <span>
-                <span className="status-dot" />
-                Superados:{' '}
-                <b className="text-foreground">
-                  {facts.data?.superseded_count ?? '—'}
-                </b>
-              </span>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-6 w-6"
-                aria-label="Actualizar hechos"
-                title="Actualizar hechos"
-                disabled={!!busy || facts.isFetching}
-                onClick={refresh}
-              >
-                {facts.isFetching ? <Spinner /> : <RotateCcw size={12} />}
-              </Button>
-            </div>
-          </div>
-
-          <div className="table-wrap">
-            <table className="facts-table">
-              <thead>
-                <tr>
-                  <th>ESTADO</th>
-                  <th>HECHO</th>
-                  <th>VIGENCIA</th>
-                  <th>IMPORTANCIA</th>
-                </tr>
-              </thead>
-              <tbody>
-                {facts.data?.facts.length ? (
-                  facts.data.facts.map((fact) => (
-                    <tr key={fact.id}>
-                      <td>
-                        <StatusBadge status={fact.status} />
-                      </td>
-                      <td
-                        className={
-                          fact.status === 'SUPERSEDED' ? 'superseded-text' : ''
-                        }
-                      >
-                        {fact.fact_text}
-                      </td>
-                      <td>
-                        {formatDate(fact.valid_from)}{' '}
-                        <span className="text-muted-foreground">→</span>{' '}
-                        {fact.valid_until ? (
-                          formatDate(fact.valid_until)
-                        ) : (
-                          <span className="text-success">Vigente</span>
-                        )}
-                      </td>
-                      <td>{score(fact.importance)}</td>
-                    </tr>
-                  ))
-                ) : (
+            <div className="table-scroll">
+              <table className="facts-table">
+                <thead>
                   <tr>
-                    <td colSpan={4} className="table-empty">
-                      {facts.isPending ? (
-                        <>
-                          <Loader2 size={18} className="loading-icon" />
-                          Cargando memoria…
-                        </>
-                      ) : (
-                        <>
-                          <Database size={20} />
-                          {facts.isError
-                            ? 'Sin conexión con la base de datos'
-                            : 'Todavía no hay hechos en la memoria'}
-                        </>
-                      )}
-                    </td>
+                    <th>Estado</th>
+                    <th>Hecho</th>
+                    <th>Vigencia</th>
+                    <th>Imp</th>
                   </tr>
-                )}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {factsData?.facts.length ? (
+                    factsData.facts.map((fact) => (
+                      <tr key={fact.id}>
+                        <td>
+                          <span
+                            className={`badge ${
+                              fact.status === 'ACTIVE'
+                                ? 'badge-active'
+                                : 'badge-superseded'
+                            }`}
+                          >
+                            {fact.status}
+                          </span>
+                        </td>
+                        <td
+                          className={
+                            fact.status === 'SUPERSEDED' ? 'superseded-text' : ''
+                          }
+                        >
+                          {fact.fact_text}
+                        </td>
+                        <td className="date-cell">
+                          {formatShortDate(fact.valid_from)} →{' '}
+                          {fact.valid_until
+                            ? formatShortDate(fact.valid_until)
+                            : 'Vigente'}
+                        </td>
+                        <td className="mono-cell">
+                          {formatScore(fact.importance)}
+                        </td>
+                      </tr>
+                    ))
+                  ) : (
+                    <tr>
+                      <td colSpan={4} className="empty-table">
+                        Sin hechos registrados para {user.username}.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </section>
-
-        <footer className="workspace-footer">
-          <span className="footer-brand">
-            <Terminal size={12} />
-            ChronosMem <span className="text-foreground">/</span> MEMORY LAB
-          </span>
-          <span className="flex items-center gap-2">
-            <Zap size={11} className="text-primary" />
-            0.6 similitud + 0.3 decay + 0.1 importancia
-          </span>
-        </footer>
       </main>
-    </>
+
+      {/* Single Footer Input */}
+      <footer className="composer-footer">
+        <form onSubmit={handleFormSubmit} className="composer-form">
+          <input
+            type="text"
+            aria-label="Mensaje para comparar ambos motores"
+            placeholder={`Día ${simDay} (${formatShortDate(simulatedDateIso)}) — Escribe un hecho o una pregunta…`}
+            value={input}
+            disabled={busy}
+            onChange={(e) => setInput(e.target.value)}
+          />
+          <Button type="submit" disabled={busy || !input.trim()}>
+            {busy ? (
+              <>
+                <Loader2 size={15} className="spin" /> Procesando…
+              </>
+            ) : (
+              <>
+                <Send size={15} /> Enviar a Ambos
+              </>
+            )}
+          </Button>
+        </form>
+      </footer>
+    </div>
   );
 }

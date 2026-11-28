@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.auth import (
+    create_access_token,
+    decode_access_token,
+    ensure_user_exists,
+    extract_bearer_token,
+    hash_password,
+    verify_password,
+)
 from app.baseline import BaselineRAGService
 from app.bitemporal import BitemporalMemoryService
 from app.config import Settings, get_settings
-from app.database import MemoryStore
+from app.database import MemoryStore, to_utc
 from app.llm import (
     FallbackLLMProvider,
     GeminiLLMProvider,
@@ -17,22 +26,24 @@ from app.llm import (
     OpenAILLMProvider,
 )
 from app.schemas import (
-    FactsResponse,
+    AuthResponse,
+    BaselineCompareResult,
+    BitemporalCompareResult,
+    CompareRequest,
+    CompareResponse,
     HealthResponse,
-    IngestRequest,
-    IngestResponse,
-    QueryRequest,
-    QueryResponse,
-    SeedResponse,
-    TimeAdvanceRequest,
-    TimeStateResponse,
+    LoginRequest,
+    MemoryFactsResponse,
+    ReconcileEvent,
+    RegisterRequest,
+    ResetResponse,
+    UserPublic,
 )
-from app.seed import DEMO_SCENARIO_STEPS
 
 
 @dataclass
 class AppServices:
-    """Container holding store, LLM provider, and memory engines."""
+    """Container holding store, LLM provider, settings, and memory engines."""
 
     settings: Settings
     store: MemoryStore
@@ -114,38 +125,18 @@ def _build_services(
     )
 
 
-def _require_llm(services: AppServices) -> tuple[LLMProvider, BaselineRAGService, BitemporalMemoryService]:
+def _require_llm(
+    services: AppServices,
+) -> tuple[LLMProvider, BaselineRAGService, BitemporalMemoryService]:
     if services.llm is None or services.baseline is None or services.bitemporal is None:
         raise HTTPException(
-            status_code=503,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
-                "GEMINI_API_KEY no configurada. Agrégala en backend/.env "
-                "o activa USE_MOCK_LLM=true para pruebas locales sin API key."
+                "No hay API Key configurada. Agrega GEMINI_API_KEY o OPENAI_API_KEY "
+                "en backend/.env, o activa USE_MOCK_LLM=true para pruebas locales."
             ),
         )
     return services.llm, services.baseline, services.bitemporal
-
-
-def _ingest_message(services: AppServices, message: str) -> IngestResponse:
-    llm, baseline, bitemporal = _require_llm(services)
-    simulated_now = services.store.get_simulated_now()
-    extracted = llm.extract_facts(message)
-    extracted_with_embeddings = [(fact, llm.embed(fact.fact_text)) for fact in extracted]
-
-    baseline_added = baseline.ingest_facts(
-        [(fact.fact_text, emb) for fact, emb in extracted_with_embeddings],
-        simulated_now=simulated_now,
-    )
-    bitemporal_actions = bitemporal.write_facts(
-        extracted_with_embeddings=extracted_with_embeddings,
-        simulated_now=simulated_now,
-    )
-    return IngestResponse(
-        simulated_now=simulated_now,
-        extracted_facts=extracted,
-        baseline_added=baseline_added,
-        bitemporal_actions=bitemporal_actions,
-    )
 
 
 def create_app(
@@ -159,109 +150,201 @@ def create_app(
 
     app = FastAPI(
         title="ChronosMem API",
-        version="0.1.0",
-        description="Bi-temporal AI memory with automatic reconciliation and exponential decay.",
+        version="0.2.0",
+        description="Multi-user bi-temporal AI memory with automatic reconciliation and exponential decay.",
     )
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=active_settings.get_cors_origins(),
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        return response
 
     def get_services() -> AppServices:
         return services
 
+    def get_authenticated_user(
+        token: str = Depends(extract_bearer_token),
+        svc: AppServices = Depends(get_services),
+    ) -> UserPublic:
+        user_id = decode_access_token(token, svc.settings)
+        return ensure_user_exists(svc.store.get_user_by_id(user_id))
+
     @app.get("/health", response_model=HealthResponse)
     def health(svc: AppServices = Depends(get_services)) -> HealthResponse:
-        _, simulated_now, days_elapsed = svc.store.get_clock_state()
         return HealthResponse(
             status="ok",
             mock_mode=svc.llm.is_mock if svc.llm is not None else False,
             provider=svc.llm.provider_name if svc.llm is not None else "unconfigured",
-            simulated_now=simulated_now,
-            days_elapsed=days_elapsed,
         )
 
-    @app.post("/ingest", response_model=IngestResponse)
-    def ingest(payload: IngestRequest, svc: AppServices = Depends(get_services)) -> IngestResponse:
-        return _ingest_message(svc, payload.message)
+    # ---------- Auth Routes ----------
 
-    @app.post("/query", response_model=QueryResponse)
-    def query(payload: QueryRequest, svc: AppServices = Depends(get_services)) -> QueryResponse:
+    @app.post("/auth/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+    def register(
+        payload: RegisterRequest, svc: AppServices = Depends(get_services)
+    ) -> AuthResponse:
+        if "@" not in payload.email or "." not in payload.email.split("@")[-1]:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Ingresa un correo electrónico válido.",
+            )
+
+        username_taken, email_taken = svc.store.user_exists(
+            payload.username, payload.email
+        )
+        if username_taken or email_taken:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="El usuario o correo electrónico ya está registrado.",
+            )
+
+        user = svc.store.create_user(
+            username=payload.username,
+            email=payload.email,
+            password_hash=hash_password(payload.password),
+        )
+        token = create_access_token(user.id, user.username, svc.settings)
+        return AuthResponse(access_token=token, user=user)
+
+    @app.post("/auth/login", response_model=AuthResponse)
+    def login(
+        payload: LoginRequest, svc: AppServices = Depends(get_services)
+    ) -> AuthResponse:
+        auth_row = svc.store.get_user_auth_by_identifier(payload.identifier)
+        if auth_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Credenciales inválidas.",
+            )
+        user, password_hash = auth_row
+        if not verify_password(payload.password, password_hash):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Credenciales inválidas.",
+            )
+        token = create_access_token(user.id, user.username, svc.settings)
+        return AuthResponse(access_token=token, user=user)
+
+    @app.get("/auth/me", response_model=UserPublic)
+    def me(current_user: UserPublic = Depends(get_authenticated_user)) -> UserPublic:
+        return current_user
+
+    # ---------- Dual-Engine Compare & Memory Routes (User-Isolated) ----------
+
+    @app.post("/chat/compare", response_model=CompareResponse)
+    def chat_compare(
+        payload: CompareRequest,
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> CompareResponse:
         llm, baseline, bitemporal = _require_llm(svc)
-        _, simulated_now, days_elapsed = svc.store.get_clock_state()
-        q_emb = llm.embed(payload.question)
+        sim_date = to_utc(payload.simulated_date)
+        analysis = llm.analyze_message(payload.message)
 
-        baseline_res = baseline.query(payload.question, q_emb, simulated_now)
-        temporal_class, bitemporal_res = bitemporal.query(
-            payload.question, q_emb, simulated_now
-        )
-        return QueryResponse(
-            simulated_now=simulated_now,
-            days_elapsed=days_elapsed,
-            temporal_classification=temporal_class,
+        added_count = 0
+        actions: list[ReconcileEvent] = []
+
+        if analysis.has_facts and analysis.facts:
+            facts_with_embeddings = [
+                (fact, llm.embed(fact.fact_text)) for fact in analysis.facts
+            ]
+            baseline_inserted = baseline.ingest_facts(
+                user_id=current_user.id,
+                fact_texts_with_embeddings=[
+                    (fact.fact_text, emb) for fact, emb in facts_with_embeddings
+                ],
+                simulated_date=sim_date,
+            )
+            added_count = len(baseline_inserted)
+            actions = bitemporal.write_facts(
+                user_id=current_user.id,
+                extracted_with_embeddings=facts_with_embeddings,
+                simulated_date=sim_date,
+            )
+
+        if analysis.is_question:
+            q_emb = llm.embed(payload.message)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_base = pool.submit(
+                    baseline.query,
+                    current_user.id,
+                    payload.message,
+                    q_emb,
+                    sim_date,
+                    added_count,
+                )
+                f_bitemp = pool.submit(
+                    bitemporal.query,
+                    current_user.id,
+                    analysis,
+                    payload.message,
+                    q_emb,
+                    sim_date,
+                    actions,
+                )
+                baseline_res = f_base.result()
+                bitemporal_res = f_bitemp.result()
+        else:
+            summary_actions = ", ".join(
+                f"{ev.action}: {ev.new_fact}" for ev in actions
+            ) or "Sin cambios."
+            baseline_res = BaselineCompareResult(
+                answer=(
+                    f"Guardado en RAG estándar ({added_count} registro(s) añadidos sin validar conflictos)."
+                ),
+                added_count=added_count,
+                retrieved=[],
+            )
+            bitemporal_res = BitemporalCompareResult(
+                answer=f"Reconciliación completada — {summary_actions}",
+                temporal_intent=analysis.temporal_intent,
+                temporal_reason=analysis.temporal_reason,
+                actions=actions,
+                retrieved=[],
+            )
+
+        return CompareResponse(
+            simulated_date=sim_date,
+            has_facts=analysis.has_facts,
+            is_question=analysis.is_question,
             baseline=baseline_res,
             bitemporal=bitemporal_res,
         )
 
-    @app.post("/time/advance", response_model=TimeStateResponse)
-    def advance_time(
-        payload: TimeAdvanceRequest, svc: AppServices = Depends(get_services)
-    ) -> TimeStateResponse:
-        base_time, simulated_now, days_elapsed = svc.store.advance_simulated_time(payload.days)
-        return TimeStateResponse(
-            base_time=base_time,
-            simulated_now=simulated_now,
-            days_elapsed=days_elapsed,
-        )
-
-    @app.get("/facts", response_model=FactsResponse)
-    def list_facts(svc: AppServices = Depends(get_services)) -> FactsResponse:
-        _, simulated_now, days_elapsed = svc.store.get_clock_state()
-        all_facts = svc.store.list_facts()
-        baseline_facts = svc.store.list_baseline_facts()
-        active_count = sum(1 for f in all_facts if f.status == "ACTIVE")
-        superseded_count = sum(1 for f in all_facts if f.status == "SUPERSEDED")
-        return FactsResponse(
-            simulated_now=simulated_now,
-            days_elapsed=days_elapsed,
+    @app.get("/memory/facts", response_model=MemoryFactsResponse)
+    def list_memory_facts(
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> MemoryFactsResponse:
+        facts = svc.store.list_facts(user_id=current_user.id)
+        baseline_facts = svc.store.list_baseline_facts(user_id=current_user.id)
+        active_count = sum(1 for f in facts if f.status == "ACTIVE")
+        superseded_count = sum(1 for f in facts if f.status == "SUPERSEDED")
+        return MemoryFactsResponse(
             active_count=active_count,
             superseded_count=superseded_count,
-            facts=all_facts,
-            baseline_facts=baseline_facts,
+            facts=facts,
+            baseline_count=len(baseline_facts),
         )
 
-    @app.post("/demo/seed", response_model=SeedResponse)
-    def seed_demo(svc: AppServices = Depends(get_services)) -> SeedResponse:
-        _require_llm(svc)
-        svc.store.reset_all()
-        messages: list[str] = []
-        for advance_days, msg in DEMO_SCENARIO_STEPS:
-            if advance_days > 0:
-                svc.store.advance_simulated_time(advance_days)
-            _ingest_message(svc, msg)
-            messages.append(msg)
-
-        _, simulated_now, days_elapsed = svc.store.get_clock_state()
-        facts_count = len(svc.store.list_facts())
-        return SeedResponse(
-            simulated_now=simulated_now,
-            days_elapsed=days_elapsed,
-            seeded_messages=messages,
-            facts_count=facts_count,
-        )
-
-    @app.post("/demo/reset", response_model=TimeStateResponse)
-    def reset_demo(svc: AppServices = Depends(get_services)) -> TimeStateResponse:
-        base_time, simulated_now, days_elapsed = svc.store.reset_all()
-        return TimeStateResponse(
-            base_time=base_time,
-            simulated_now=simulated_now,
-            days_elapsed=days_elapsed,
-        )
+    @app.post("/memory/reset", response_model=ResetResponse)
+    def reset_memory(
+        current_user: UserPublic = Depends(get_authenticated_user),
+        svc: AppServices = Depends(get_services),
+    ) -> ResetResponse:
+        deleted = svc.store.reset_user_memory(user_id=current_user.id)
+        return ResetResponse(status="reset", deleted_facts=deleted)
 
     return app
 
